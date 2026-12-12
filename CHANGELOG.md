@@ -6,7 +6,11 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-11
+
 - Fixed nested workspace selections so an outer folder cannot include files from a nested root or override its ignore rules. Each root appears once at the top level.
+- Fixed **Select Git Changes** skipping untracked files and **Select Open Editors** skipping open notebooks.
+- **Copy Selected** now reports when the selection reaches the shared 10,000-file limit across workspace roots. If the XML exceeds 50,000,000 UTF-16 code units, it warns and leaves the clipboard unchanged.
 - Clarified that token estimates cover saved file contents and exclude XML markup.
 
 ## [1.4.0] - 2025-11-29

@@ -1,7 +1,7 @@
 # Context Craft
 
 ![VS Code](https://img.shields.io/badge/VS%20Code-%5E1.96.2-blue?logo=visualstudiocode&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.4.0-6b5b95)
+![Version](https://img.shields.io/badge/version-1.4.1-6b5b95)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
 Select files in a VS Code tree, estimate their token count, and copy their saved contents as XML for an LLM prompt.
