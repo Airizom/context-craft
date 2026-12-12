@@ -6,6 +6,10 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-11
+
+- Compressed the extension icon without changing its pixels to meet the VS Code Marketplace size limit. This release includes all fixes from 1.4.1, which was available only on GitHub and Open VSX.
+
 ## [1.4.1] - 2026-12-11
 
 - Fixed nested workspace selections so an outer folder cannot include files from a nested root or override its ignore rules. Each root appears once at the top level.
