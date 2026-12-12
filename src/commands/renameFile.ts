@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
-import { ensureTrailingSep, isWorkspaceRoot } from "./fileUtils";
+import { ensureTrailingSep, isWorkspaceRoot, validateRenameInput } from "./fileUtils";
 import { updateSelectedPaths } from "./commandUtils";
 
 export function registerRenameFileCommand(
@@ -17,7 +17,7 @@ export function registerRenameFileCommand(
 			}
 			if (isWorkspaceRoot(uri)) {
 				vscode.window.showWarningMessage(
-					"Renaming workspace roots is not supported. Update your workspace folders instead."
+					"Renaming a workspace root or a folder that contains one is not supported. Update your workspace folders instead."
 				);
 				return;
 			}
@@ -25,10 +25,16 @@ export function registerRenameFileCommand(
 			const newName = await vscode.window.showInputBox({
 				prompt: "Enter new name",
 				value: currentName,
-				valueSelection: [0, currentName.lastIndexOf(".") !== -1 ? currentName.lastIndexOf(".") : currentName.length]
+				valueSelection: [0, currentName.lastIndexOf(".") !== -1 ? currentName.lastIndexOf(".") : currentName.length],
+				validateInput: value => validateRenameInput(value)
 			});
 
 			if (!newName || newName === currentName) {
+				return;
+			}
+			const invalidReason = validateRenameInput(newName);
+			if (invalidReason) {
+				vscode.window.showErrorMessage(invalidReason);
 				return;
 			}
 

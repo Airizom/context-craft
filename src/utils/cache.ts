@@ -1,9 +1,12 @@
 export function evictOldestCacheEntries<T>(cache: Map<string, T>, maxSize: number): void {
-	if (cache.size > maxSize) {
-		const entries = Array.from(cache.entries());
-		const toDelete = entries.slice(0, cache.size - maxSize);
-		for (const [key] of toDelete) {
-			cache.delete(key);
+	let excess = cache.size - maxSize;
+	if (excess <= 0) {
+		return;
+	}
+	for (const key of cache.keys()) {
+		cache.delete(key);
+		if (--excess <= 0) {
+			break;
 		}
 	}
 }

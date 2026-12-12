@@ -5,6 +5,7 @@
     "outDir": "out",
     "lib": ["ES2022"],
     "sourceMap": true,
+    "noEmitOnError": true,
     "rootDir": "src",
     "strict": true /* enable all strict type-checking options */,
     "skipLibCheck": true

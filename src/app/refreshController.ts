@@ -47,22 +47,31 @@ export function createRefreshController(options: RefreshControllerOptions): Refr
 		const checkedCount = fileTreeProvider.checkedPaths.size;
 		console.log(`[ContextCraft] refresh start seq=${mySeq} checked=${checkedCount}`);
 		statusUi.setCalculating(checkedCount > 0 ? `${checkedCount} selected` : undefined);
-		const t0 = Date.now();
-		const resolvedFiles = await resolveSelectedFiles(fileTreeProvider, undefined, currentAbort.signal);
-		if (mySeq !== refreshSeq) {
-			return;
+		const signal = currentAbort.signal;
+		try {
+			const t0 = Date.now();
+			const resolvedFiles = await resolveSelectedFiles(fileTreeProvider, undefined, signal);
+			if (mySeq !== refreshSeq) {
+				return;
+			}
+			const t1 = Date.now();
+			console.log(`[ContextCraft] resolveSelectedFiles seq=${mySeq} files=${resolvedFiles.length} in ${t1 - t0}ms`);
+			const filesCount = resolvedFiles.length;
+			const t2 = Date.now();
+			const tokens = await countTokens(resolvedFiles, signal);
+			if (mySeq !== refreshSeq) {
+				return;
+			}
+			const t3 = Date.now();
+			console.log(`[ContextCraft] countTokens seq=${mySeq} totalTokens=${tokens} in ${t3 - t2}ms (total ${t3 - t0}ms)`);
+			statusUi.updateCounts(filesCount, tokens);
+		} catch (error) {
+			if (mySeq !== refreshSeq) {
+				return;
+			}
+			console.error(`[ContextCraft] refresh failed seq=${mySeq}`, error);
+			statusUi.setError();
 		}
-		const t1 = Date.now();
-		console.log(`[ContextCraft] resolveSelectedFiles seq=${mySeq} files=${resolvedFiles.length} in ${t1 - t0}ms`);
-		const filesCount = resolvedFiles.length;
-		const t2 = Date.now();
-		const tokens = await countTokens(resolvedFiles, currentAbort.signal);
-		if (mySeq !== refreshSeq) {
-			return;
-		}
-		const t3 = Date.now();
-		console.log(`[ContextCraft] countTokens seq=${mySeq} totalTokens=${tokens} in ${t3 - t2}ms (total ${t3 - t0}ms)`);
-		statusUi.updateCounts(filesCount, tokens);
 	};
 
 	const debouncedRefreshAndUpdate = debounce(refreshAndUpdate, 200);
@@ -70,10 +79,17 @@ export function createRefreshController(options: RefreshControllerOptions): Refr
 	const handleWorkspaceFoldersChanged = async () => {
 		console.log("[ContextCraft] Workspace folders changed, pruning selections and refreshing tree");
 		const selectionsPruned = pruneSelectionsOutsideWorkspace(fileTreeProvider);
-		if (selectionsPruned) {
-			await persistSelections();
+		try {
+			if (selectionsPruned) {
+				await persistSelections();
+			}
+		} catch (error) {
+			// The event listener discards this promise, so report here instead of rejecting.
+			console.error("[ContextCraft] failed to persist pruned selections", error);
+		} finally {
+			// Refresh regardless of persistence outcome.
+			debouncedRefreshAndUpdate();
 		}
-		debouncedRefreshAndUpdate();
 	};
 
 	return {

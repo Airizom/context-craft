@@ -53,8 +53,12 @@ export async function countTokens(paths: string[], signal?: AbortSignal): Promis
                 }
 
                 const bytes = await vscode.workspace.fs.readFile(uri);
+                if (signal?.aborted) {
+                    return 0;
+                }
                 const text = Buffer.from(bytes).toString("utf8");
-                const tokens = encode(text).length;
+                // Treat special-token markers (e.g. "<|endoftext|>") in file contents as plain text.
+                const tokens = encode(text, { disallowedSpecial: new Set() }).length;
 
                 tokenCache.set(absPath, {
                     tokens,
@@ -70,6 +74,10 @@ export async function countTokens(paths: string[], signal?: AbortSignal): Promis
             }
         }))
     );
+
+    if (signal?.aborted) {
+        return 0;
+    }
 
     const total = tokenCounts.reduce((a, b) => a + b, 0);
     const end = Date.now();

@@ -50,9 +50,48 @@ suite("toggleSelection()", () => {
 		assert.ok(provider.checkedPaths.has(fileA2), "fileA2 should have been re-selected to compensate");
 	});
 
+	test("checking the filesystem root clears redundant descendant entries", async function () {
+		this.timeout(1000);
+		const fsRoot = path.parse(process.cwd()).root;
+		const descendant = path.join(fsRoot, "project", "file.txt");
+		const rootProvider = new MockFileTreeProvider({});
+		rootProvider.checkedPaths.add(descendant);
+
+		await toggleSelection(toUri(fsRoot), true, rootProvider as any);
+
+		assert.deepStrictEqual(Array.from(rootProvider.checkedPaths), [fsRoot]);
+	});
+
+	test("unchecking the filesystem root removes explicit descendants", async function () {
+		this.timeout(1000);
+		const fsRoot = path.parse(process.cwd()).root;
+		const descendant = path.join(fsRoot, "project", "file.txt");
+		const rootProvider = new MockFileTreeProvider({});
+		rootProvider.checkedPaths.add(fsRoot);
+		rootProvider.checkedPaths.add(descendant);
+
+		await toggleSelection(toUri(fsRoot), false, rootProvider as any);
+
+		assert.deepStrictEqual(Array.from(rootProvider.checkedPaths), []);
+	});
+
+	test("a failed child lookup during uncheck preserves the original selection", async function () {
+		this.timeout(1000);
+		provider.checkedPaths.add(folderA);
+		provider.checkedPaths.add(fileB1);
+		const original = Array.from(provider.checkedPaths);
+		provider.getChildren = async () => {
+			throw new Error("lookup failed");
+		};
+
+		await assert.rejects(toggleSelection(toUri(fileA1), false, provider as any), /lookup failed/);
+
+		assert.deepStrictEqual(Array.from(provider.checkedPaths), original);
+	});
+
 	test("unchecking a deep descendant only deselects that leaf", async function () {
 		this.timeout(1000);
-		const root = "/tmp/root";
+		const root = path.resolve("/tmp/root");
 		const folder = path.join(root, "folder");
 		const sub = path.join(folder, "sub");
 		const a = path.join(sub, "a.txt");

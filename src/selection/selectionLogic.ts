@@ -7,25 +7,41 @@ export async function toggleSelection(
 	isChecked: boolean,
 	fileTreeProvider: FileTreeProvider
 ): Promise<void> {
+	const snapshot: string[] = Array.from(fileTreeProvider.checkedPaths);
+	try {
+		await applyToggle(target, isChecked, fileTreeProvider);
+	} catch (error) {
+		// Roll back so a failed tree read cannot leave a partially applied selection.
+		fileTreeProvider.checkedPaths.clear();
+		for (const p of snapshot) {
+			fileTreeProvider.checkedPaths.add(p);
+		}
+		throw error;
+	}
+}
+
+async function applyToggle(
+	target: vscode.Uri,
+	isChecked: boolean,
+	fileTreeProvider: FileTreeProvider
+): Promise<void> {
 	const targetPath: string = target.fsPath;
-	const startsWithSep: string = targetPath + path.sep;
+	const startsWithSep: string = targetPath.endsWith(path.sep) ? targetPath : targetPath + path.sep;
+	const root = vscode.workspace.getWorkspaceFolder(target)?.uri.fsPath;
+
+	// A path prefix alone can also match explicit selections in nested roots.
+	for (const checked of fileTreeProvider.checkedPaths) {
+		if (checked !== targetPath && checked.startsWith(startsWithSep) &&
+			vscode.workspace.getWorkspaceFolder(vscode.Uri.file(checked))?.uri.fsPath === root) {
+			fileTreeProvider.checkedPaths.delete(checked);
+		}
+	}
 
 	if (isChecked) {
 		fileTreeProvider.checkedPaths.add(targetPath);
-
-		for (const pathInSet of Array.from(fileTreeProvider.checkedPaths)) {
-			if (pathInSet !== targetPath && pathInSet.startsWith(startsWithSep)) {
-				fileTreeProvider.checkedPaths.delete(pathInSet);
-			}
-		}
 	} else {
 		fileTreeProvider.checkedPaths.delete(targetPath);
-		for (const pathInSet of Array.from(fileTreeProvider.checkedPaths)) {
-			if (pathInSet.startsWith(startsWithSep)) {
-				fileTreeProvider.checkedPaths.delete(pathInSet);
-			}
-		}
-		const selectedAncestors: vscode.Uri[] = findAllSelectedAncestors(target, fileTreeProvider);
+		const selectedAncestors = findAllSelectedAncestors(target, fileTreeProvider, root);
 		for (const ancestor of selectedAncestors) {
 			fileTreeProvider.checkedPaths.delete(ancestor.fsPath);
 		}
@@ -59,11 +75,11 @@ async function reselectSiblingsExcept(
 	}
 }
 
-function findAllSelectedAncestors(descendant: vscode.Uri, fileTreeProvider: FileTreeProvider): vscode.Uri[] {
+function findAllSelectedAncestors(descendant: vscode.Uri, fileTreeProvider: FileTreeProvider, root: string | undefined): vscode.Uri[] {
 	const result: vscode.Uri[] = [];
 	let cursor: vscode.Uri | undefined = descendant;
 
-	while (cursor !== undefined) {
+	while (cursor !== undefined && cursor.fsPath !== root) {
 		const parent: vscode.Uri | undefined =
 			path.dirname(cursor.fsPath) === cursor.fsPath ? undefined : vscode.Uri.file(path.dirname(cursor.fsPath));
 

@@ -16,9 +16,19 @@ export async function collectFiles(
 	if (signal?.aborted) {
 		return [];
 	}
+	// Nested workspace folders are collected separately with their own ignore rules.
+	if ((vscode.workspace.workspaceFolders?.length ?? 0) > 1 &&
+		vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath !== root.fsPath) {
+		return [];
+	}
 	const rel = path.relative(root.fsPath, uri.fsPath).split(path.sep).join("/");
 	const stat = await fsLimit(async () => vscode.workspace.fs.stat(uri));
-	if (stat.type === vscode.FileType.Directory) {
+	// FileType is a bit set: links report Directory | SymbolicLink or File | SymbolicLink.
+	if ((stat.type & vscode.FileType.Directory) !== 0) {
+		if ((stat.type & vscode.FileType.SymbolicLink) !== 0) {
+			// Do not follow directory links; they can form cycles or point outside the workspace.
+			return [];
+		}
 		const relDir = rel === "" ? undefined : `${rel}/`;
 		if (relDir && ignoreParser.ignores(relDir)) {
 			return [];

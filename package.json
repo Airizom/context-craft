@@ -51,26 +51,31 @@
     "commands": [
       {
         "command": "contextCraft.selectGitChanges",
+        "category": "Context Craft",
         "title": "Select Git Changes",
         "icon": "$(git-commit)"
       },
       {
         "command": "contextCraft.selectOpenEditors",
+        "category": "Context Craft",
         "title": "Select Open Editors",
         "icon": "$(files)"
       },
       {
         "command": "contextCraft.unselectAll",
+        "category": "Context Craft",
         "title": "Unselect All",
         "icon": "$(circle-slash)"
       },
       {
         "command": "contextCraft.copySelected",
+        "category": "Context Craft",
         "title": "Copy Selected",
         "icon": "$(copy)"
       },
       {
         "command": "contextCraft.refresh",
+        "category": "Context Craft",
         "title": "Refresh",
         "icon": "$(refresh)"
       },
@@ -108,6 +113,40 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "contextCraft.openFile",
+          "when": "false"
+        },
+        {
+          "command": "contextCraft.openToSide",
+          "when": "false"
+        },
+        {
+          "command": "contextCraft.revealInOS",
+          "when": "false"
+        },
+        {
+          "command": "contextCraft.openInTerminal",
+          "when": "false"
+        },
+        {
+          "command": "contextCraft.copyPath",
+          "when": "false"
+        },
+        {
+          "command": "contextCraft.copyRelativePath",
+          "when": "false"
+        },
+        {
+          "command": "contextCraft.renameFile",
+          "when": "false"
+        },
+        {
+          "command": "contextCraft.deleteFile",
+          "when": "false"
+        }
+      ],
       "view/item/context": [
         {
           "command": "contextCraft.openFile",
@@ -184,7 +223,8 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src",
-    "build:tests": "npm run compile",
+    "clean:tests": "node -e \"require('fs').rmSync('out/test', { recursive: true, force: true })\"",
+    "build:tests": "npm run clean:tests && npm run compile",
     "test:unit": "npm run build:tests && npm run test:unit:run",
     "test:unit:run": "mocha --config .mocharc.json \"out/test/suite/**/*.test.js\"",
     "test:integration": "npm run build:tests && npm run test:integration:run",
@@ -192,7 +232,6 @@
     "test": "npm run lint && npm run build:tests && npm run test:unit:run && npm run test:integration:run"
   },
   "devDependencies": {
-    "@types/glob": "^8.1.0",
     "@types/mocha": "^10.0.10",
     "@types/node": "20.x",
     "@types/proxyquire": "^1.3.31",
@@ -200,11 +239,10 @@
     "@types/vscode": "^1.96.2",
     "@typescript-eslint/eslint-plugin": "^8.31.1",
     "@typescript-eslint/parser": "^8.31.1",
-    "@vscode/test-cli": "^0.0.10",
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.1.0",
     "eslint": "^9.25.1",
-    "glob": "^10.3.10",
-    "mocha": "^10.8.2",
+    "mocha": "^11.8.0",
     "proxyquire": "^2.1.3",
     "sinon": "^20.0.0",
     "typescript": "^5.8.3"

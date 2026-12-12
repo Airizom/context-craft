@@ -8,6 +8,17 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	public readonly kindCache = new Map<string, vscode.FileType>();
 	public readonly childrenCache = new Map<string, vscode.Uri[]>();
 	private readonly debouncedRefreshAndUpdate: () => void;
+	private pendingSubtreeInvalidations = new Set<string>();
+	/**
+	 * Invalidation bookkeeping used to stop in-flight filesystem reads from
+	 * committing results that a watcher event has already invalidated. Only
+	 * recorded while reads are in flight, so the maps stay bounded.
+	 */
+	private invalidationSeq = 0;
+	private lastFullInvalidation = 0;
+	private inFlightReads = 0;
+	private readonly pathInvalidations = new Map<string, number>();
+	private readonly subtreeInvalidations = new Map<string, number>();
 
 	public constructor(initialChecked: Set<string>, context: vscode.ExtensionContext, debouncedRefreshAndUpdate: () => void) {
 		this.checkedPaths = initialChecked;
@@ -18,32 +29,14 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 			false,
 			false
 		);
-		watcher.onDidCreate((uri) => {
-			if (this.shouldIgnoreWatcherEvent(uri)) { return; }
-			this.kindCache.delete(uri.fsPath);
-			this.kindCache.delete(path.dirname(uri.fsPath));
-			this.childrenCache.delete(uri.fsPath);
-			this.childrenCache.delete(path.dirname(uri.fsPath));
-			this.debouncedRefreshAndUpdate();
-		});
-		watcher.onDidDelete((uri) => {
-			if (this.shouldIgnoreWatcherEvent(uri)) { return; }
-			this.kindCache.delete(uri.fsPath);
-			this.kindCache.delete(path.dirname(uri.fsPath));
-			this.childrenCache.delete(uri.fsPath);
-			this.childrenCache.delete(path.dirname(uri.fsPath));
-			this.debouncedRefreshAndUpdate();
-		});
-		watcher.onDidChange((uri) => {
-			if (this.shouldIgnoreWatcherEvent(uri)) { return; }
-			this.kindCache.delete(uri.fsPath);
-			this.childrenCache.delete(path.dirname(uri.fsPath));
-			this.debouncedRefreshAndUpdate();
-		});
+		watcher.onDidCreate((uri) => this.handleWatcherEvent(uri, true));
+		watcher.onDidDelete((uri) => this.handleWatcherEvent(uri, true));
+		watcher.onDidChange((uri) => this.handleWatcherEvent(uri, false));
 		context.subscriptions.push(watcher);
 	}
 
 	public async getChildren(element?: vscode.Uri): Promise<vscode.Uri[]> {
+		this.flushSubtreeInvalidations();
 		if (!element) {
 			const roots = vscode.workspace.workspaceFolders ?? [];
 			// For multi-root workspaces, show workspace folders as top-level items
@@ -56,17 +49,27 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 			}
 			// For single-root, show the contents directly
 			const childUris: vscode.Uri[] = [];
+			const types = new Map<string, vscode.FileType>();
 			for (const ws of roots) {
-				const entries = await vscode.workspace.fs.readDirectory(ws.uri);
+				const startSeq = this.beginRead();
+				let entries: [string, vscode.FileType][];
+				let stale: boolean;
+				try {
+					entries = await vscode.workspace.fs.readDirectory(ws.uri);
+					stale = this.wasInvalidatedSince(ws.uri.fsPath, startSeq);
+				} finally {
+					this.endRead();
+				}
 				for (const [name, type] of entries) {
 					const candidate = vscode.Uri.joinPath(ws.uri, name);
-					if (!this.isIgnored(candidate)) {
+					types.set(candidate.fsPath, type);
+					if (!stale) {
 						this.kindCache.set(candidate.fsPath, type);
-						childUris.push(candidate);
 					}
+					childUris.push(candidate);
 				}
 			}
-			return this.sortUris(childUris);
+			return this.sortUris(childUris, types);
 		}
 		const cacheKey = element.fsPath;
 		const cachedChildren = this.childrenCache.get(cacheKey);
@@ -74,34 +77,160 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 			return cachedChildren;
 		}
 
-		const children = await vscode.workspace.fs.readDirectory(element);
+		const startSeq = this.beginRead();
+		let children: [string, vscode.FileType][];
+		let stale: boolean;
+		try {
+			children = await vscode.workspace.fs.readDirectory(element);
+			stale = this.wasInvalidatedSince(cacheKey, startSeq);
+		} finally {
+			this.endRead();
+		}
 		const visible = [] as vscode.Uri[];
+		const types = new Map<string, vscode.FileType>();
 		for (const [name, type] of children) {
 			const candidate = vscode.Uri.joinPath(element, name);
-			if (!this.isIgnored(candidate)) {
-				this.kindCache.set(candidate.fsPath, type);
-				visible.push(candidate);
+			// Configured roots already appear at the top level.
+			if (this.hasDirectoryFlag(type) && vscode.workspace.getWorkspaceFolder(candidate)?.uri.fsPath === candidate.fsPath) {
+				continue;
 			}
+			types.set(candidate.fsPath, type);
+			visible.push(candidate);
 		}
-		const sorted = this.sortUris(visible);
-		this.childrenCache.set(cacheKey, sorted);
+		const sorted = this.sortUris(visible, types);
+		if (!stale) {
+			for (const [key, type] of types) {
+				this.kindCache.set(key, type);
+			}
+			this.childrenCache.set(cacheKey, sorted);
+		}
 		return sorted;
 	}
 
-	private isIgnored(uri: vscode.Uri): boolean {
-		return false;
+	private beginRead(): number {
+		this.inFlightReads++;
+		return this.invalidationSeq;
+	}
+
+	private endRead(): void {
+		this.inFlightReads--;
+		if (this.inFlightReads === 0) {
+			this.pathInvalidations.clear();
+			this.subtreeInvalidations.clear();
+		}
+	}
+
+	private recordInvalidation(uri: vscode.Uri, structural: boolean): void {
+		this.invalidationSeq++;
+		if (this.inFlightReads === 0) {
+			return;
+		}
+		const seq = this.invalidationSeq;
+		this.pathInvalidations.set(uri.fsPath, seq);
+		this.pathInvalidations.set(path.dirname(uri.fsPath), seq);
+		if (structural) {
+			this.subtreeInvalidations.set(uri.fsPath, seq);
+		}
+	}
+
+	/**
+	 * True if a watcher event since `startSeq` touched `fsPath` itself, one of
+	 * its direct children, or replaced a directory containing it. Must be called
+	 * before the matching endRead(), which may clear the recorded invalidations.
+	 */
+	private wasInvalidatedSince(fsPath: string, startSeq: number): boolean {
+		if (this.lastFullInvalidation > startSeq) {
+			return true;
+		}
+		if (this.invalidationSeq === startSeq) {
+			return false;
+		}
+		if ((this.pathInvalidations.get(fsPath) ?? 0) > startSeq) {
+			return true;
+		}
+		let current = fsPath;
+		while (true) {
+			if ((this.subtreeInvalidations.get(current) ?? 0) > startSeq) {
+				return true;
+			}
+			const parent = path.dirname(current);
+			if (parent === current) {
+				return false;
+			}
+			current = parent;
+		}
+	}
+
+	private handleWatcherEvent(uri: vscode.Uri, structural: boolean): void {
+		const parentPath = path.dirname(uri.fsPath);
+		// Events that can change a visible listing must always invalidate and refresh:
+		// the parent's (or entry's own) children are cached, or the parent is a
+		// workspace root (root listings are not cached but are always shown).
+		const affectsVisibleListing =
+			this.childrenCache.has(parentPath) ||
+			this.childrenCache.has(uri.fsPath) ||
+			this.isWorkspaceRootPath(parentPath);
+		this.recordInvalidation(uri, structural);
+		this.kindCache.delete(uri.fsPath);
+		this.childrenCache.delete(parentPath);
+		if (structural) {
+			this.kindCache.delete(parentPath);
+			this.childrenCache.delete(uri.fsPath);
+			// A structural event at a directory may replace its whole subtree.
+			this.pendingSubtreeInvalidations.add(uri.fsPath);
+		}
+		if (!affectsVisibleListing && this.shouldIgnoreWatcherEvent(uri)) { return; }
+		this.debouncedRefreshAndUpdate();
+	}
+
+	/**
+	 * Evicts cached entries beneath every queued subtree root in one pass. Queued
+	 * rather than run per event so a burst of watcher events (installs, branch
+	 * switches) costs a single scan before the next cache read.
+	 */
+	private flushSubtreeInvalidations(): void {
+		if (this.pendingSubtreeInvalidations.size === 0) {
+			return;
+		}
+		const roots = this.pendingSubtreeInvalidations;
+		this.pendingSubtreeInvalidations = new Set<string>();
+		for (const cache of [this.kindCache, this.childrenCache] as Map<string, unknown>[]) {
+			for (const key of Array.from(cache.keys())) {
+				let current = path.dirname(key);
+				while (true) {
+					if (roots.has(current)) {
+						cache.delete(key);
+						break;
+					}
+					const parent = path.dirname(current);
+					if (parent === current) {
+						break;
+					}
+					current = parent;
+				}
+			}
+		}
+	}
+
+	private isWorkspaceRootPath(fsPath: string): boolean {
+		return (vscode.workspace.workspaceFolders ?? []).some(ws => ws.uri.fsPath === fsPath);
 	}
 
 	private shouldIgnoreWatcherEvent(uri: vscode.Uri): boolean {
-		const pathSegments = uri.fsPath.split(path.sep);
+		const root = vscode.workspace.getWorkspaceFolder(uri);
+		if (!root) {
+			return false;
+		}
+		const relativePath = path.relative(root.uri.fsPath, uri.fsPath);
+		const pathSegments = relativePath.split(path.sep);
 		const ignoredDirs = new Set(['.git', 'node_modules', '.vscode', 'dist', 'build', 'out', 'target', '.next', '.nuxt']);
 		return pathSegments.some(segment => ignoredDirs.has(segment));
 	}
 
-	private sortUris(uris: vscode.Uri[]): vscode.Uri[] {
+	private sortUris(uris: vscode.Uri[], types: Map<string, vscode.FileType>): vscode.Uri[] {
 		return uris.sort((a, b) => {
-			const aIsDir = this.isDirectorySync(a);
-			const bIsDir = this.isDirectorySync(b);
+			const aIsDir = this.hasDirectoryFlag(types.get(a.fsPath));
+			const bIsDir = this.hasDirectoryFlag(types.get(b.fsPath));
 			if (aIsDir && !bIsDir) {
 				return -1;
 			}
@@ -138,44 +267,52 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	private computeCheckboxState(
 		element: vscode.Uri
 	): vscode.TreeItemCheckboxState {
-		if (this.checkedPaths.has(element.fsPath)) {
-			return vscode.TreeItemCheckboxState.Checked;
-		}
-
-		let parentPath: string = path.dirname(element.fsPath);
-		while (parentPath !== element.fsPath) {
-			if (this.checkedPaths.has(parentPath)) {
+		const root = vscode.workspace.getWorkspaceFolder(element)?.uri.fsPath;
+		let current = element.fsPath;
+		while (true) {
+			if (this.checkedPaths.has(current)) {
 				return vscode.TreeItemCheckboxState.Checked;
 			}
-			const next: string = path.dirname(parentPath);
-			if (next === parentPath) {
+			const parent = path.dirname(current);
+			if (current === root || parent === current) {
 				break;
 			}
-			parentPath = next;
+			current = parent;
 		}
 		return vscode.TreeItemCheckboxState.Unchecked;
 	}
 
 	public getParent(element: vscode.Uri): vscode.ProviderResult<vscode.Uri> {
 		const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
+		const elementKey = element.toString();
 		// If element is a workspace root in multi-root mode, it has no parent
 		if (workspaceFolders.length > 1) {
 			for (const ws of workspaceFolders) {
-				if (element.fsPath === ws.uri.fsPath) {
+				if (elementKey === ws.uri.toString()) {
 					return undefined;
 				}
 			}
 		}
-		const parentPath = path.dirname(element.fsPath);
+		// Derive the parent from the URI path so scheme and authority are preserved
+		// (remote and virtual workspaces must not be turned into file: URIs).
+		const parent = element.with({ path: path.posix.dirname(element.path) });
+		const parentKey = parent.toString();
 		// Check if parent is the workspace root
 		for (const ws of workspaceFolders) {
-			if (parentPath === ws.uri.fsPath) {
+			if (parentKey === ws.uri.toString()) {
 				// In multi-root, return the workspace folder as parent
 				// In single-root, return undefined (no parent)
 				return workspaceFolders.length > 1 ? ws.uri : undefined;
 			}
 		}
-		return vscode.Uri.file(parentPath);
+		return parent;
+	}
+
+	public invalidateFileSystemCache(): void {
+		this.lastFullInvalidation = ++this.invalidationSeq;
+		this.childrenCache.clear();
+		this.kindCache.clear();
+		this.pendingSubtreeInvalidations.clear();
 	}
 
 	public refresh(uri?: vscode.Uri): void {
@@ -194,19 +331,31 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	}
 
 	private async isDirectory(uri: vscode.Uri): Promise<boolean> {
-		if (!this.kindCache.has(uri.fsPath)) {
-			try {
-				const stat = await vscode.workspace.fs.stat(uri);
-				this.kindCache.set(uri.fsPath, stat.type);
-			} catch {
-				this.kindCache.set(uri.fsPath, vscode.FileType.Unknown);
-			}
+		this.flushSubtreeInvalidations();
+		const cached = this.kindCache.get(uri.fsPath);
+		if (cached !== undefined) {
+			return this.hasDirectoryFlag(cached);
 		}
-		return this.kindCache.get(uri.fsPath) === vscode.FileType.Directory;
+		const startSeq = this.beginRead();
+		let type: vscode.FileType;
+		let stale: boolean;
+		try {
+			try {
+				type = (await vscode.workspace.fs.stat(uri)).type;
+			} catch {
+				type = vscode.FileType.Unknown;
+			}
+			stale = this.wasInvalidatedSince(uri.fsPath, startSeq);
+		} finally {
+			this.endRead();
+		}
+		if (!stale) {
+			this.kindCache.set(uri.fsPath, type);
+		}
+		return this.hasDirectoryFlag(type);
 	}
 
-	private isDirectorySync(uri: vscode.Uri): boolean {
-		const cached = this.kindCache.get(uri.fsPath);
-		return cached === vscode.FileType.Directory;
+	private hasDirectoryFlag(type: vscode.FileType | undefined): boolean {
+		return type !== undefined && (type & vscode.FileType.Directory) !== 0;
 	}
 }

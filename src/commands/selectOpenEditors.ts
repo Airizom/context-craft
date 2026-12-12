@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
 import { updateSelectedPaths } from "./commandUtils";
+import { beginBulkSelection } from "./bulkSelection";
 
 export function registerSelectOpenEditorsCommand(
 	context: vscode.ExtensionContext,
@@ -10,12 +11,17 @@ export function registerSelectOpenEditorsCommand(
 	const disposable = vscode.commands.registerCommand(
 		"contextCraft.selectOpenEditors",
 		async () => {
+			beginBulkSelection(fileTreeProvider);
 			const candidateUris = new Map<string, vscode.Uri>();
 
 			for (const tabGroup of vscode.window.tabGroups.all) {
 				for (const tab of tabGroup.tabs) {
 					const input = tab.input;
-					if (input instanceof vscode.TabInputText) {
+					if (
+						input instanceof vscode.TabInputText ||
+						input instanceof vscode.TabInputNotebook ||
+						input instanceof vscode.TabInputCustom
+					) {
 						candidateUris.set(input.uri.fsPath, input.uri);
 					}
 				}

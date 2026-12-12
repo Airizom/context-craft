@@ -28,7 +28,8 @@ export function registerTreeViewFocus(
 			documentUri,
 			{
 				select: true,
-				focus: true,
+				// Only sync the highlight; never pull keyboard focus away from the editor.
+				focus: false,
 				expand: true
 			}
 		).then(undefined, (error: unknown) => {

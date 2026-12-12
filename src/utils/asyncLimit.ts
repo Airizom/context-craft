@@ -1,4 +1,7 @@
 export function createLimit(concurrency: number) {
+	if (!(concurrency >= 1)) {
+		throw new RangeError(`concurrency must be a number >= 1, received ${concurrency}`);
+	}
 	const queue: Array<() => void> = [];
 	let running = 0;
 	return function limit<T>(fn: () => Promise<T>): Promise<T> {

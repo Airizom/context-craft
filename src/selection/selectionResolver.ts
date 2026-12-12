@@ -1,8 +1,38 @@
 import * as vscode from "vscode";
+import * as path from "path";
 import { MAX_COLLECTED_FILES } from "../constants";
 import { getIgnoreParser } from "../services/ignoreParser";
 import { collectFiles } from "../services/fileCollector";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
+
+const unreadableIgnoreRoots = new Set<string>();
+
+function warnUnreadableIgnoreFile(root: vscode.Uri): void {
+	if (unreadableIgnoreRoots.has(root.fsPath)) {
+		return;
+	}
+	unreadableIgnoreRoots.add(root.fsPath);
+	void vscode.window.showWarningMessage(
+		`Context Craft skipped selected files in ${root.fsPath} because its .gitignore could not be read.`
+	);
+}
+
+// Drop selections already covered by another selected ancestor so each subtree is collected once.
+function dropCoveredSelections(uris: vscode.Uri[]): vscode.Uri[] {
+	const paths = new Set(uris.map(uri => uri.fsPath));
+	return uris.filter(uri => {
+		let current = uri.fsPath;
+		let parent = path.dirname(current);
+		while (parent !== current) {
+			if (paths.has(parent)) {
+				return false;
+			}
+			current = parent;
+			parent = path.dirname(current);
+		}
+		return true;
+	});
+}
 
 export async function resolveSelectedFiles(
 	fileTree: FileTreeProvider,
@@ -24,46 +54,42 @@ export async function resolveSelectedFiles(
 		}
 		byRoot.get(key)!.uris.push(uri);
 	}
+	// Walk selections in a stable order so the status and clipboard use the same
+	// subset when different roots or directories compete for the last slots.
+	const counter = { count: 0 };
+	const files = new Set<string>();
+	for (const group of byRoot.values()) {
+		if (signal?.aborted || counter.count >= MAX_COLLECTED_FILES) {
+			break;
+		}
+		let ignoreParser: Awaited<ReturnType<typeof getIgnoreParser>>;
+		try {
+			ignoreParser = await getIgnoreParser(group.root);
+			unreadableIgnoreRoots.delete(group.root.fsPath);
+		} catch (error) {
+			console.error(`[ContextCraft] skipping selections under ${group.root.fsPath}: .gitignore could not be read`, error);
+			warnUnreadableIgnoreFile(group.root);
+			continue;
+		}
 
-	console.log(`[ContextCraft] resolveSelectedFiles roots=${byRoot.size}`);
-	for (const [key, group] of byRoot) {
-		console.log(`[ContextCraft]  root=${key} selections=${group.uris.length}`);
-	}
-
-	const nestedPerRoot: string[][] = await Promise.all(
-		Array.from(byRoot.values()).map(async (group) => {
-			const ignoreParser = await getIgnoreParser(group.root);
-			const capCounter = { count: 0 };
-			const nestedArrays = await Promise.all(
-				group.uris.map(async (uri) => {
-					try {
-						const tSel0 = Date.now();
-						const filesForSel = await collectFiles(
-							uri,
-							ignoreParser,
-							group.root,
-							signal,
-							MAX_COLLECTED_FILES,
-							capCounter
-						);
-						const tSel1 = Date.now();
-						console.log(`[ContextCraft]  collected ${filesForSel.length} files from ${uri.fsPath} in ${tSel1 - tSel0}ms`);
-						return filesForSel;
-					} catch (error) {
-						console.error("[ContextCraft] collectFiles failed for selection", uri.fsPath, error);
-						return [] as string[];
-					}
-				})
-			);
-			if (capCounter.count >= MAX_COLLECTED_FILES) {
-				console.warn(`[ContextCraft] traversal capped at ${MAX_COLLECTED_FILES} files for root ${group.root.fsPath}`);
+		for (const uri of dropCoveredSelections(group.uris)) {
+			if (signal?.aborted || counter.count >= MAX_COLLECTED_FILES) {
+				break;
 			}
-			return nestedArrays.flat();
-		})
-	);
-
-	const files = nestedPerRoot.flat();
-	return Array.from(new Set(files));
+			try {
+				const collected = await collectFiles(uri, ignoreParser, group.root, signal, MAX_COLLECTED_FILES, counter);
+				for (const file of collected) {
+					files.add(file);
+				}
+			} catch (error) {
+				console.error("[ContextCraft] collectFiles failed for selection", uri.fsPath, error);
+			}
+		}
+	}
+	if (counter.count >= MAX_COLLECTED_FILES) {
+		console.warn(`[ContextCraft] traversal reached the selection limit of ${MAX_COLLECTED_FILES} files`);
+	}
+	return Array.from(files);
 }
 
 export function pruneSelectionsOutsideWorkspace(fileTreeProvider: FileTreeProvider): boolean {

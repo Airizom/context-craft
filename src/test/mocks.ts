@@ -134,6 +134,8 @@ export function createVsCodeMock(options: VsCodeMockOptions = {}): typeof import
 		name: path.basename(folderPath),
 		index
 	}));
+	// VS Code assigns a resource to its most specific workspace folder.
+	const deepestFirst = [...(workspaceFolders ?? [])].sort((a, b) => b.uri.fsPath.length - a.uri.fsPath.length);
 
 	return {
 		Uri: {
@@ -143,6 +145,11 @@ export function createVsCodeMock(options: VsCodeMockOptions = {}): typeof import
 		workspace: {
 			fs: fsMock,
 			workspaceFolders,
+			getWorkspaceFolder: (uri: vscode.Uri) => deepestFirst.find(folder => {
+				const root = folder.uri;
+				return root.scheme === uri.scheme && root.authority === uri.authority &&
+					(uri.fsPath === root.fsPath || uri.fsPath.startsWith(path.join(root.fsPath, path.sep)));
+			}),
 			createFileSystemWatcher: () => createFileSystemWatcherMock()
 		},
 		FileType: mockFileType,

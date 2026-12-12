@@ -6,6 +6,9 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+- Fixed nested workspace selections so an outer folder cannot include files from a nested root or override its ignore rules. Each root appears once at the top level.
+- Clarified that token estimates cover saved file contents and exclude XML markup.
+
 ## [1.4.0] - 2025-11-29
 
 - Feature: added **Select Open Editors** to replace the selection with every open text editor in the workspace, with clear feedback for skipped non-workspace files.

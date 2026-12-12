@@ -4,6 +4,7 @@ export interface StatusUi {
 	updateCounts: (filesCount: number, tokensCount: number) => void;
 	setCalculating: (hint?: string) => void;
 	setNoWorkspace: () => void;
+	setError: () => void;
 }
 
 export function createStatusUi(
@@ -14,7 +15,7 @@ export function createStatusUi(
 		vscode.StatusBarAlignment.Left,
 		95
 	);
-	tokenStatusBar.tooltip = "Tokens that will be copied by Context Craft";
+	tokenStatusBar.tooltip = "Estimated tokens in saved file contents (cl100k_base, excluding XML markup)";
 	tokenStatusBar.show();
 	tokenStatusBar.text = "$(symbol-string) 0 files | 0 tokens";
 	context.subscriptions.push(tokenStatusBar);
@@ -37,9 +38,15 @@ export function createStatusUi(
 		treeView.message = "No workspace folder";
 	};
 
+	const setError = () => {
+		tokenStatusBar.text = "$(error) Token count failed";
+		treeView.message = "Could not calculate token count";
+	};
+
 	return {
 		updateCounts,
 		setCalculating,
-		setNoWorkspace
+		setNoWorkspace,
+		setError
 	};
 }

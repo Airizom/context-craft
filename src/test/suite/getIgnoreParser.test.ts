@@ -54,4 +54,39 @@ suite("getIgnoreParser", () => {
 		assert.notStrictEqual(parser1, parser3, "should return new parser after file change");
 		assert.ok(parser3.ignores("test.tmp"), "new parser should include updated rules");
 	});
-}); 
+
+	test("applies default directory exclusions when .gitignore is missing", async function () {
+		this.timeout(3000);
+		const parser = await getIgnoreParser(toUri(tempRoot));
+		assert.strictEqual(parser.ignores("anything.log"), false);
+		for (const name of [".git", "node_modules", "out", "dist"]) {
+			assert.ok(parser.ignores(`nested/${name}/file.txt`));
+		}
+	});
+
+	test("combines workspace rules with defaults and keeps Git metadata excluded", async () => {
+		await fs.writeFile(gitignoreFile, "*.tmp\n!dist/\n!.git/\n");
+		const parser = await getIgnoreParser(toUri(tempRoot));
+		assert.ok(parser.ignores("ignored.tmp"));
+		assert.ok(parser.ignores(".git/config"));
+		assert.ok(parser.ignores("nested/.git"));
+		assert.ok(parser.ignores("node_modules/package/index.js"));
+		assert.strictEqual(parser.ignores("dist/keep.txt"), false);
+	});
+
+	test("rejects when .gitignore exists but cannot be read", async function () {
+		this.timeout(3000);
+		await fs.writeFile(gitignoreFile, "*.log\n");
+		const workspaceFs = vscodeMock.workspace.fs as unknown as { readFile: (uri: vscode.Uri) => Promise<Uint8Array> };
+		const originalReadFile = workspaceFs.readFile;
+		workspaceFs.readFile = async () => {
+			throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+		};
+		try {
+			await assert.rejects(getIgnoreParser(toUri(tempRoot)), /permission denied/);
+		} finally {
+			workspaceFs.readFile = originalReadFile;
+		}
+		assert.strictEqual(ignoreParserCache.size, 0, "failed loads should not be cached");
+	});
+});

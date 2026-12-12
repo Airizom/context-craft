@@ -15,7 +15,7 @@ export function registerCopyRelativePathCommand(context: vscode.ExtensionContext
 				return;
 			}
 			const relativePath = path.relative(workspaceFolder.uri.fsPath, uri.fsPath);
-			await vscode.env.clipboard.writeText(relativePath);
+			await vscode.env.clipboard.writeText(relativePath || ".");
 		}
 	);
 	context.subscriptions.push(disposable);

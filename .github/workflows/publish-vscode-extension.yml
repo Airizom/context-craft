@@ -18,20 +18,25 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
 
       - name: Lint, test & build
-        run: |
-          npm run lint
-          npm run compile
+        run: xvfb-run -a npm test
 
       - name: Package VSIX
         id: package-vsix
         run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            expected_tag="v$(node -p 'require("./package.json").version')"
+            if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
+              printf 'Release tag %s does not match the package.json version (expected %s).\n' "$GITHUB_REF_NAME" "$expected_tag" >&2
+              exit 1
+            fi
+          fi
           npx vsce package
           echo "vsix-path=$(ls *.vsix)" >> $GITHUB_OUTPUT
 
@@ -45,6 +50,14 @@ jobs:
     needs: build-and-release
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install publish tools
+        run: npm ci --prefix .github/publish-tools --ignore-scripts
       - name: Download VSIX artifact
         uses: actions/download-artifact@v4
         with:
@@ -52,12 +65,20 @@ jobs:
       - name: Publish to VS Code Marketplace
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx vsce publish --packagePath $(ls *.vsix) -p "$VSCE_PAT"
+        run: .github/publish-tools/node_modules/.bin/vsce publish --packagePath ./*.vsix
 
   publish-open-vsx:
     needs: build-and-release
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install publish tools
+        run: npm ci --prefix .github/publish-tools --ignore-scripts
       - name: Download VSIX artifact
         uses: actions/download-artifact@v4
         with:
@@ -65,4 +86,4 @@ jobs:
       - name: Publish to Open VSX
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: npx ovsx publish $(ls *.vsix) -p "$OVSX_PAT" 
+        run: .github/publish-tools/node_modules/.bin/ovsx publish --packagePath ./*.vsix

@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { registerCommands } from "./commands";
 import { updateSelectedPaths } from "./commands/commandUtils";
+import { createCheckboxHandler } from "./app/checkboxHandler";
 import { createRefreshController } from "./app/refreshController";
 import { createStatusUi } from "./app/statusUi";
 import { registerTreeViewFocus } from "./app/treeViewFocus";
@@ -46,31 +47,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		refresh: refreshController.debouncedRefreshAndUpdate
 	});
 
-	const checkboxDisposable = treeView.onDidChangeCheckboxState(async (event) => {
-		try {
-			const togglePromises: Promise<void>[] = [];
-			console.log(`[ContextCraft] checkbox change items=${event.items.length}`);
-			for (const [element, checkboxState] of event.items) {
-				togglePromises.push(
-					toggleSelection(
-						element,
-						checkboxState === vscode.TreeItemCheckboxState.Checked,
-						fileTreeProvider
-					)
-				);
-			}
-			await Promise.all(togglePromises);
-			console.log(`[ContextCraft] checkbox toggled; checkedPaths.size=${fileTreeProvider.checkedPaths.size}`);
-			// Persist selection state, but do not block UI updates
-			void updateSelectedPaths(context, fileTreeProvider).then(undefined, (err: unknown) =>
-				console.error("[ContextCraft] workspaceState update failed", err)
-			);
-		} catch (error) {
-			console.error("[ContextCraft] Checkbox handler failed:", error);
-		} finally {
-			await refreshController.refreshAndUpdate();
-		}
+	const handleCheckboxChange = createCheckboxHandler({
+		provider: fileTreeProvider,
+		checkedState: vscode.TreeItemCheckboxState.Checked,
+		toggleSelection,
+		persistSelections: () => updateSelectedPaths(context, fileTreeProvider),
+		refresh: () => refreshController.refreshAndUpdate(),
+		getSelectionSize: () => fileTreeProvider.checkedPaths.size
 	});
+	const checkboxDisposable = treeView.onDidChangeCheckboxState(handleCheckboxChange);
 	context.subscriptions.push(checkboxDisposable);
 
 	registerTreeViewFocus(context, treeView);
@@ -79,6 +64,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 	context.subscriptions.push(
 		vscode.workspace.onDidChangeWorkspaceFolders(() => {
+			// A directory may have moved between a cached listing and the top level.
+			fileTreeProvider.invalidateFileSystemCache();
 			void refreshController.handleWorkspaceFoldersChanged();
 		})
 	);

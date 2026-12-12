@@ -1,17 +1,17 @@
 import * as assert from 'assert';
-
-// You can import and use all API from the 'vscode' module
-// as well as import your extension to test it
 import * as vscode from 'vscode';
-// import * as myExtension from '../../extension';
 
-suite('Extension Test Suite', function () {
-	this.timeout(5000);
-	vscode.window.showInformationMessage('Start all tests.');
+const EXTENSION_ID = 'airizom.context-craft';
 
-	test('Sample test', function () {
-		this.timeout(5000);
-		assert.strictEqual(-1, [1, 2, 3].indexOf(5));
-		assert.strictEqual(-1, [1, 2, 3].indexOf(0));
+suite('Extension Host Smoke Test', function () {
+	this.timeout(20000);
+
+	test('Context Craft activates successfully', async function () {
+		const extension = vscode.extensions.getExtension(EXTENSION_ID);
+		assert.ok(extension, `Extension ${EXTENSION_ID} should be installed in the test host`);
+
+		await extension.activate();
+
+		assert.strictEqual(extension.isActive, true, 'Extension should be active after activate()');
 	});
 });

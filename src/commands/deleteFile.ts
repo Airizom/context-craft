@@ -17,7 +17,7 @@ export function registerDeleteFileCommand(
 			}
 			if (isWorkspaceRoot(uri)) {
 				vscode.window.showWarningMessage(
-					"Deleting workspace roots is not supported. Remove the folder from the workspace instead."
+					"Deleting a workspace root or a folder that contains one is not supported. Remove the folder from the workspace instead."
 				);
 				return;
 			}
@@ -34,16 +34,24 @@ export function registerDeleteFileCommand(
 						recursive: true,
 						useTrash: true
 					});
-					const selectionChanged = removeDeletedSelections(fileTreeProvider, uri.fsPath);
-					if (selectionChanged) {
-						await updateSelectedPaths(context, fileTreeProvider);
-						debouncedRefreshAndUpdate();
-					}
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					vscode.window.showErrorMessage(
 						`Failed to move '${fileName}' to Trash: ${message}`
 					);
+					return;
+				}
+				const selectionChanged = removeDeletedSelections(fileTreeProvider, uri.fsPath);
+				if (selectionChanged) {
+					try {
+						await updateSelectedPaths(context, fileTreeProvider);
+					} catch (error) {
+						const message = error instanceof Error ? error.message : String(error);
+						vscode.window.showErrorMessage(
+							`Moved '${fileName}' to Trash, but failed to save the updated selection: ${message}`
+						);
+					}
+					debouncedRefreshAndUpdate();
 				}
 			}
 		}

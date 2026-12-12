@@ -47,14 +47,57 @@ suite("countTokens()", () => {
 		assert.strictEqual(actualTokenCount, expectedTokenCount);
 	});
 
+	test("counts tokenizer control markers in file contents as plain text", async function () {
+		this.timeout(3000);
+		const markerFile: string = path.join(tempRoot, "marker.txt");
+		const content = "Docs mention <|endoftext|> as a marker.";
+		await fs.writeFile(markerFile, content);
+
+		const expectedTokenCount: number = encode(content, { disallowedSpecial: new Set() }).length;
+		const actualTokenCount: number = await countTokens([markerFile]);
+
+		assert.ok(expectedTokenCount > 0);
+		assert.strictEqual(actualTokenCount, expectedTokenCount);
+	});
+
 	test("caches results until the file changes", async function () {
 		this.timeout(3000);
-		const first: number = await countTokens([tempFile]);
+		const cacheFile: string = path.join(tempRoot, "cache-probe.txt");
+		const initialContent = "Hello world – token test";
+		const updatedContent = "A much longer replacement sentence with many more tokens than before.";
+		await fs.writeFile(cacheFile, initialContent);
 
-		await fs.writeFile(tempFile, "Hello world – token test");
+		const workspaceFs = vscodeMock.workspace.fs as unknown as { readFile: (uri: { fsPath: string }) => Promise<Uint8Array> };
+		const originalReadFile = workspaceFs.readFile;
+		let reads = 0;
+		workspaceFs.readFile = async (uri) => {
+			if (uri.fsPath === path.resolve(cacheFile)) {
+				reads++;
+			}
+			return originalReadFile.call(workspaceFs, uri);
+		};
 
-		const second: number = await countTokens([tempFile]);
-		assert.strictEqual(second, first, "cache should have been hit");
+		try {
+			const first: number = await countTokens([cacheFile]);
+			assert.strictEqual(first, encode(initialContent).length);
+			assert.strictEqual(reads, 1, "first count should read the file");
+
+			const second: number = await countTokens([cacheFile]);
+			assert.strictEqual(second, first);
+			assert.strictEqual(reads, 1, "unchanged file should be served from cache without a read");
+
+			await fs.writeFile(cacheFile, updatedContent);
+			const { mtimeMs } = await fs.stat(cacheFile);
+			const bumped = (mtimeMs + 5000) / 1000;
+			await fs.utimes(cacheFile, bumped, bumped);
+
+			const third: number = await countTokens([cacheFile]);
+			assert.strictEqual(reads, 2, "changed file should be read again");
+			assert.notStrictEqual(encode(updatedContent).length, first);
+			assert.strictEqual(third, encode(updatedContent).length, "count should reflect updated content");
+		} finally {
+			workspaceFs.readFile = originalReadFile;
+		}
 	});
 
 	test("returns 0 for oversized files", async function () {
@@ -93,5 +136,52 @@ suite("countTokens()", () => {
 
 		const followUp = await countTokens([tempFile]);
 		assert.ok(followUp > 0, "subsequent requests should still work after abort");
+	});
+
+	test("returns 0 when aborted while a file read is pending after another file finished", async function () {
+		this.timeout(3000);
+		const slowFile: string = path.join(tempRoot, "slow.txt");
+		const fastFile: string = path.join(tempRoot, "fast.txt");
+		await fs.writeFile(slowFile, "Slow file content");
+		await fs.writeFile(fastFile, "Fast file content");
+
+		const workspaceFs = vscodeMock.workspace.fs as unknown as { readFile: (uri: { fsPath: string }) => Promise<Uint8Array> };
+		const originalReadFile = workspaceFs.readFile;
+		let releaseSlowRead!: () => void;
+		const slowReadGate = new Promise<void>(resolve => { releaseSlowRead = resolve; });
+		let markSlowReadStarted!: () => void;
+		const slowReadStarted = new Promise<void>(resolve => { markSlowReadStarted = resolve; });
+		let markFastReadDone!: () => void;
+		const fastReadDone = new Promise<void>(resolve => { markFastReadDone = resolve; });
+
+		workspaceFs.readFile = async (uri) => {
+			if (uri.fsPath === path.resolve(slowFile)) {
+				markSlowReadStarted();
+				await slowReadGate;
+				return originalReadFile.call(workspaceFs, uri);
+			}
+			const result = await originalReadFile.call(workspaceFs, uri);
+			if (uri.fsPath === path.resolve(fastFile)) {
+				markFastReadDone();
+			}
+			return result;
+		};
+
+		try {
+			const controller = new AbortController();
+			const pending = countTokens([slowFile, fastFile], controller.signal);
+			await Promise.all([slowReadStarted, fastReadDone]);
+			// Let the fast worker finish encoding and contribute its count.
+			await new Promise(resolve => setImmediate(resolve));
+			controller.abort();
+			releaseSlowRead();
+			const total: number = await pending;
+			assert.strictEqual(total, 0, "a request canceled mid-read should return 0");
+		} finally {
+			workspaceFs.readFile = originalReadFile;
+		}
+
+		const slowFollowUp = await countTokens([slowFile]);
+		assert.strictEqual(slowFollowUp, encode("Slow file content").length);
 	});
 });

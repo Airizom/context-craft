@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
 import { updateSelectedPaths } from "./commandUtils";
+import { beginBulkSelection } from "./bulkSelection";
 
 export function registerSelectGitChangesCommand(
 	context: vscode.ExtensionContext,
@@ -10,6 +11,7 @@ export function registerSelectGitChangesCommand(
 	const disposable = vscode.commands.registerCommand(
 		"contextCraft.selectGitChanges",
 		async () => {
+			const isCurrent = beginBulkSelection(fileTreeProvider);
 			// Get the Git extension API
 			const gitExtension = vscode.extensions.getExtension("vscode.git");
 			if (!gitExtension) {
@@ -17,16 +19,27 @@ export function registerSelectGitChangesCommand(
 				return;
 			}
 
-			const git = gitExtension.isActive
-				? gitExtension.exports
-				: await gitExtension.activate();
+			let api;
+			try {
+				const git = gitExtension.isActive
+					? gitExtension.exports
+					: await gitExtension.activate();
 
-			if (!git) {
-				vscode.window.showWarningMessage("Unable to access Git API");
+				if (!git) {
+					vscode.window.showWarningMessage("Unable to access Git API");
+					return;
+				}
+				if (git.enabled === false) {
+					vscode.window.showWarningMessage("Git is disabled. Enable the 'git.enabled' setting to select Git changes.");
+					return;
+				}
+
+				api = git.getAPI(1);
+			} catch (error) {
+				console.warn("[ContextCraft] Failed to access Git API", error);
+				vscode.window.showWarningMessage("Unable to access Git API. Make sure Git is enabled.");
 				return;
 			}
-
-			const api = git.getAPI(1);
 			if (!api || api.repositories.length === 0) {
 				vscode.window.showInformationMessage("No Git repositories found in workspace");
 				return;
@@ -40,12 +53,15 @@ export function registerSelectGitChangesCommand(
 				const workingTreeChanges = repo.state.workingTreeChanges;
 				const indexChanges = repo.state.indexChanges;
 				const mergeChanges = repo.state.mergeChanges;
+				// Present when git.untrackedChanges is "separate"
+				const untrackedChanges = repo.state.untrackedChanges ?? [];
 
 				// Combine all changes
 				const allChanges = [
 					...workingTreeChanges,
 					...indexChanges,
-					...mergeChanges
+					...mergeChanges,
+					...untrackedChanges
 				];
 
 				for (const change of allChanges) {
@@ -57,6 +73,10 @@ export function registerSelectGitChangesCommand(
 			}
 
 			const { selectablePaths, missingCount, outOfWorkspaceCount } = await filterSelectableUris(candidateUris);
+			if (!isCurrent()) {
+				// A newer bulk selection operation superseded this one while it was pending.
+				return;
+			}
 			const skippedDetails = formatSkippedDetails(missingCount, outOfWorkspaceCount);
 
 			if (selectablePaths.size === 0) {
