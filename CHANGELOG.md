@@ -6,6 +6,12 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-13
+
+- Token counting now runs in a background worker. Unrelated file changes no longer restart the count.
+- Context Craft batches checkbox updates and limits concurrent file reads and metadata checks for large selections.
+- **Copy Selected** uses the same saved text for XML and uncached token estimates. If token counting fails, the copy can still finish with a “token estimate unavailable” notice.
+
 ## [1.4.2] - 2026-12-11
 
 - Compressed the extension icon without changing its pixels to meet the VS Code Marketplace size limit. This release includes all fixes from 1.4.1, which was available only on GitHub and Open VSX.
