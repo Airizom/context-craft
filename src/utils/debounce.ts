@@ -1,14 +1,9 @@
-
-export function debounce<T extends (...args: any[]) => any>(
-	func: T,
-	delay: number
-): (...args: Parameters<T>) => void {
-	let timeoutId: NodeJS.Timeout | undefined;
-
-	return function (...args: Parameters<T>): void {
-		clearTimeout(timeoutId);
-		timeoutId = setTimeout(() => {
-			func(...args);
-		}, delay);
+export function debounce<T extends unknown[]>(func: (...args: T) => void, delay: number) {
+	let timeout: NodeJS.Timeout | undefined;
+	const cancel = () => clearTimeout(timeout);
+	const schedule = (...args: T) => {
+		cancel();
+		timeout = setTimeout(() => func(...args), delay);
 	};
+	return Object.assign(schedule, { cancel });
 }

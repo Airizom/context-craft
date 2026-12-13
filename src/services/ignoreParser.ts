@@ -8,7 +8,7 @@ function createParser(workspaceRules: string) {
     return ignore().add(defaultRules).add(workspaceRules).add(".git");
 }
 
-export const ignoreParserCache: Map<string, { parser: ReturnType<typeof ignore>; mtime: number }> = new Map();
+export const ignoreParserCache: Map<string, { parser: ReturnType<typeof ignore>; mtime: number | undefined }> = new Map();
 
 export async function getIgnoreParser(workspaceRootUri: vscode.Uri): Promise<ReturnType<typeof ignore>> {
     const gitIgnoreUri = vscode.Uri.joinPath(workspaceRootUri, ".gitignore");
@@ -35,8 +35,11 @@ export async function getIgnoreParser(workspaceRootUri: vscode.Uri): Promise<Ret
     } catch (error) {
         if (isFileNotFound(error)) {
             console.log(`[ContextCraft] getIgnoreParser no .gitignore for ${workspaceRootUri.fsPath}`);
-            return createParser("");
+            const parser = createParser("");
+            ignoreParserCache.set(workspaceRootUri.fsPath, { parser, mtime: undefined });
+            return parser;
         }
+        ignoreParserCache.delete(workspaceRootUri.fsPath);
         console.error(`[ContextCraft] getIgnoreParser failed to load .gitignore for ${workspaceRootUri.fsPath}`, error);
         throw error;
     }

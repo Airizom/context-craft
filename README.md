@@ -47,7 +47,7 @@ A single-folder workspace shows its contents directly. A multi-root workspace sh
 
 Checking a folder covers its descendants within that root. Unchecking a child keeps its siblings selected. Expanding or collapsing a folder only changes what you see. Selections persist in VS Code workspace state under `contextCraft.selectedPaths`.
 
-The tree follows file system changes. Use **Refresh** to reload directory listings and recalculate the totals after a large change.
+The tree follows file system changes. Changes outside the selection can update the tree without restarting the token count. Changes to a selected workspace’s top-level `.gitignore` trigger a rescan. Use **Refresh** to reload directory listings and recalculate the totals after a large change.
 
 ## Commands
 
@@ -80,13 +80,13 @@ Right-click a file or folder in the tree. Rename and Delete protect workspace ro
 
 ## Status & safety feedback
 
-The status bar and tree header show `Calculating…` during a scan, then a summary such as `3 files | 820 tokens`. A new refresh cancels the previous scan. The file count includes placeholder entries.
+The status bar and tree header show `Calculating…` during a scan, then a summary such as `3 files | 820 tokens`. A new refresh cancels the previous scan. Tokenization runs in a background worker. The extension caches estimates for up to 10,000 files and checks modification times and sizes before reusing them. The file count includes placeholder entries.
 
 **Token estimates cover saved text only.** Context Craft counts each file with `cl100k_base` and sums the results. XML markup, paths, CDATA escaping, and other prompt text add overhead. Models using a different encoding, such as GPT-4o with `o200k_base`, can also produce different counts.
 
 ## Selection rules & XML payload
 
-**Copy Selected** reads files from disk. Unsaved editor changes are excluded. Selecting Git changes copies the current saved files, including any saved edits made after staging.
+**Copy Selected** reads files from disk and uses the same saved text for the XML and any uncached token estimates. If tokenization fails, the copy can still complete with a “token estimate unavailable” notice. Unsaved editor changes are excluded. Selecting Git changes copies the current saved files, including any saved edits made after staging.
 
 - **Ignore rules.** Each workspace root uses its own top-level `.gitignore`. Additional `.gitignore` files in ordinary subdirectories do not apply. If a root's ignore file exists but cannot be read, Context Craft warns and skips that root.
 - **Default exclusions.** Git metadata (`.git`) is always excluded. The root rules can re-include `node_modules/`, `out/`, and `dist/`, which are skipped by default.

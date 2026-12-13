@@ -10,7 +10,10 @@ suite("resolveSelectedFiles()", () => {
 	const badRoot = path.resolve("/ws/bad");
 
 	type Collector = typeof import("../../services/fileCollector").collectFiles;
-	const defaultCollector: Collector = async (uri) => [path.join(uri.fsPath, "file.txt")];
+	const defaultCollector: Collector = async uris => {
+		assert.ok(Array.isArray(uris));
+		return uris.map(uri => path.join(uri.fsPath, "file.txt"));
+	};
 
 	function load(warnings: string[], collectFiles: Collector = defaultCollector, bothReadable = false) {
 		const base = createVsCodeMock({ workspaceFolders: [okRoot, badRoot] });
@@ -54,15 +57,8 @@ suite("resolveSelectedFiles()", () => {
 	});
 
 	test("shares the traversal budget across workspace roots", async () => {
-		const { resolveSelectedFiles } = load([], async (uri, _ignore, _root, _signal, limit, counter) => {
-			const result = [];
-			for (const name of ["first", "second"]) {
-				if (counter!.count < limit!) {
-					counter!.count++;
-					result.push(path.join(uri.fsPath, name));
-				}
-			}
-			return result;
+		const { resolveSelectedFiles } = load([], async (_uris, _ignore, root, _signal, limit) => {
+			return ["first", "second"].slice(0, limit).map(name => path.join(root.fsPath, name));
 		}, true);
 		const tree = { checkedPaths: new Set([okRoot, badRoot]) };
 		assert.deepStrictEqual(await resolveSelectedFiles(tree as never), [
@@ -76,9 +72,10 @@ suite("resolveSelectedFiles()", () => {
 		const fileB = path.join(folder, "b.txt");
 		const other = path.join(okRoot, "other.txt");
 		const calls: string[] = [];
-		const { resolveSelectedFiles } = load([], async (uri) => {
-			calls.push(uri.fsPath);
-			return uri.fsPath === folder ? [fileA, fileB] : [uri.fsPath];
+		const { resolveSelectedFiles } = load([], async (uris) => {
+			assert.ok(Array.isArray(uris));
+			calls.push(...uris.map(uri => uri.fsPath));
+			return uris.flatMap(uri => uri.fsPath === folder ? [fileA, fileB] : [uri.fsPath]);
 		});
 		// Shape left by checking every file in a folder: children kept alongside the rebalanced parent.
 		const tree = { checkedPaths: new Set([fileA, fileB, folder, other]) };

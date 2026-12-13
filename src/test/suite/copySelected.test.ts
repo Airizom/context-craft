@@ -1,5 +1,6 @@
 import * as assert from "assert";
 import * as path from "path";
+import { createVsCodeMock } from "../mocks";
 import proxyquire = require("proxyquire");
 
 const proxyquireNoCallThru = proxyquire.noCallThru();
@@ -46,7 +47,7 @@ suite("Copy Selected command", () => {
 			vscode: vscodeMock,
 			"../constants": { MAX_PREVIEW_BYTES: 1024, MAX_COPY_PAYLOAD_CHARS: 1_000_000, MAX_COLLECTED_FILES: 2 },
 			"../tree/FileTreeProvider": {},
-			"../services/tokenCounter": { countTokens: async () => 1 },
+			"../services/tokenCounter": { countTextTokens: async () => 1 },
 			"../utils/binary": { isBinary: async () => false }
 		}) as typeof import("../../commands/copySelected");
 
@@ -65,6 +66,72 @@ suite("Copy Selected command", () => {
 		assert.strictEqual(infos.length, 1);
 		assert.match(infos[0], /estimated content tokens/);
 		assert.match(infos[0], /File limit reached \(2\)/);
+	});
+
+	test("shares one stat and one text read per file, preserves order and excludes placeholders from tokens", async () => {
+		const root = path.resolve("/workspace");
+		const names = ["a.txt", "b.bin", "c.big", "d.txt"];
+		const files = names.map(name => path.join(root, name));
+		const stats: string[] = [];
+		const reads: string[] = [];
+		let failEstimate = false;
+		const counted: string[] = [];
+		const messages: string[] = [];
+		const metadata = { size: 20, mtime: 1, ctime: 1, type: 1 };
+		let handler!: () => Promise<void>;
+		let clipboard = "";
+		const mock = createVsCodeMock({
+			workspaceFolders: [root],
+			fsOverrides: {
+				stat: async uri => {
+					stats.push(uri.fsPath);
+					return uri.fsPath === files[2] ? { ...metadata, size: 200001 } : metadata;
+				},
+				readFile: async uri => {
+					reads.push(uri.fsPath);
+					if (uri.fsPath === files[0]) {
+						await new Promise(resolve => setImmediate(resolve));
+					}
+					return Buffer.from(path.basename(uri.fsPath) + " ]]>");
+				}
+			}
+		});
+		const { registerCopySelectedCommand } = proxyquireNoCallThru("../../commands/copySelected", {
+			vscode: {
+				...mock,
+				commands: { registerCommand: (_: string, fn: typeof handler) => { handler = fn; } },
+				env: { clipboard: { writeText: async (xml: string) => { clipboard = xml; } } },
+				window: { showInformationMessage: (message: string) => messages.push(message) }
+			},
+			"../services/tokenCounter": { countTextTokens: async (_: string, info: unknown, text: string) => {
+				assert.strictEqual(info, metadata);
+				if (failEstimate) {
+					throw new Error("Tokenizer unavailable");
+				}
+				counted.push(text);
+				return 3;
+			} },
+			"../utils/binary": { isBinary: async (file: string, info: unknown) => {
+				assert.strictEqual(info, metadata);
+				return file === files[1];
+			} }
+		}) as typeof import("../../commands/copySelected");
+		registerCopySelectedCommand({ subscriptions: [] } as never, {} as never, async () => [...files].reverse());
+		await handler();
+		assert.deepStrictEqual(stats, files);
+		assert.deepStrictEqual(reads, [files[0], files[3]]);
+		assert.deepStrictEqual(counted.sort(), ["a.txt ]]>", "d.txt ]]>"]);
+		assert.deepStrictEqual([...clipboard.matchAll(/<file name="([^"]+)"/g)].map(m => m[1]), names);
+		assert.match(clipboard, /b.bin" binary="true"/);
+		assert.match(clipboard, /c.big" truncated="true"/);
+		assert.match(messages[0], /6 estimated content tokens/);
+
+		const expected = clipboard;
+		clipboard = "";
+		failEstimate = true;
+		await handler();
+		assert.strictEqual(clipboard, expected);
+		assert.match(messages[1], /token estimate unavailable/);
 	});
 
 	test("reports the payload limit and leaves the clipboard unchanged when the selection is too large", async () => {
@@ -106,7 +173,7 @@ suite("Copy Selected command", () => {
 			// but all three together exceed it.
 			"../constants": { MAX_PREVIEW_BYTES: 1024, MAX_COPY_PAYLOAD_CHARS: 300 },
 			"../tree/FileTreeProvider": {},
-			"../services/tokenCounter": { countTokens: async () => 1 },
+			"../services/tokenCounter": { countTextTokens: async () => 1 },
 			"../utils/binary": { isBinary: async () => false }
 		}) as typeof import("../../commands/copySelected");
 

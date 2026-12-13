@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
 import { updateSelectedPaths } from "./commandUtils";
+import { mapConcurrent } from "../utils/asyncLimit";
 import { beginBulkSelection } from "./bulkSelection";
 
 export function registerSelectGitChangesCommand(
@@ -72,7 +73,7 @@ export function registerSelectGitChangesCommand(
 				}
 			}
 
-			const { selectablePaths, missingCount, outOfWorkspaceCount } = await filterSelectableUris(candidateUris);
+			const { selectablePaths, missingCount, outOfWorkspaceCount } = await filterSelectableUris(candidateUris, isCurrent);
 			if (!isCurrent()) {
 				// A newer bulk selection operation superseded this one while it was pending.
 				return;
@@ -106,24 +107,28 @@ export function registerSelectGitChangesCommand(
 }
 
 async function filterSelectableUris(
-	candidateUris: Map<string, vscode.Uri>
+	candidateUris: Map<string, vscode.Uri>,
+	isCurrent: () => boolean
 ): Promise<{ selectablePaths: Set<string>; missingCount: number; outOfWorkspaceCount: number }> {
 	const selectablePaths = new Set<string>();
 	let missingCount = 0;
 	let outOfWorkspaceCount = 0;
-	const checks = Array.from(candidateUris.entries()).map(async ([fsPath, uri]) => {
-		const exists = await uriExists(uri);
-		if (!exists) {
-			missingCount++;
-			return;
-		}
-		if (!isInWorkspace(uri)) {
+	const candidates: vscode.Uri[] = [];
+	for (const uri of candidateUris.values()) {
+		if (isInWorkspace(uri)) {
+			candidates.push(uri);
+		} else {
 			outOfWorkspaceCount++;
-			return;
 		}
-		selectablePaths.add(fsPath);
-	});
-	await Promise.all(checks);
+	}
+	const exists = await mapConcurrent(candidates, 24, uriExists, isCurrent);
+	for (const [index, found] of exists.entries()) {
+		if (found) {
+			selectablePaths.add(candidates[index].fsPath);
+		} else {
+			missingCount++;
+		}
+	}
 	return { selectablePaths, missingCount, outOfWorkspaceCount };
 }
 

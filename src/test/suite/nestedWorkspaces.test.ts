@@ -74,6 +74,17 @@ suite("Nested workspace folders", () => {
 		assert.ok(!tree.checkedPaths.has(sibling));
 	});
 
+	test("a saved multi-root selection survives reload and clearing the outer root", async () => {
+		const { tree, toggle } = harness([visible]);
+		await toggle(outer, true);
+		const saved = Array.from(tree.checkedPaths);
+		const restored = harness(saved);
+		assert.deepStrictEqual(await restored.resolve(), [visible, sibling]);
+		assert.ok(await restored.checked(visible));
+		await restored.toggle(outer, false);
+		assert.deepStrictEqual(await restored.resolve(), [visible]);
+	});
+
 	test("resolving the outer root skips the nested subtree until selected with its own ignore rules", async () => {
 		const { toggle, resolve } = harness([outer]);
 		assert.deepStrictEqual(await resolve(), [sibling]);

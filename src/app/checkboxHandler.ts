@@ -3,7 +3,7 @@ import type * as vscode from "vscode";
 export interface CheckboxHandlerDeps<P> {
 	provider: P;
 	checkedState: vscode.TreeItemCheckboxState;
-	toggleSelection: (target: vscode.Uri, isChecked: boolean, provider: P) => Promise<void>;
+	toggleSelections: (items: Array<[vscode.Uri, boolean]>, provider: P) => Promise<void>;
 	persistSelections: () => Promise<void>;
 	refresh: () => Promise<void>;
 	getSelectionSize?: () => number;
@@ -22,9 +22,10 @@ export function createCheckboxHandler<P>(
 	const processBatch = async (items: ReadonlyArray<[vscode.Uri, vscode.TreeItemCheckboxState]>): Promise<void> => {
 		try {
 			console.log(`[ContextCraft] checkbox change items=${items.length}`);
-			for (const [element, checkboxState] of items) {
-				await deps.toggleSelection(element, checkboxState === deps.checkedState, deps.provider);
-			}
+			await deps.toggleSelections(
+				items.map(([element, state]) => [element, state === deps.checkedState]),
+				deps.provider
+			);
 			if (deps.getSelectionSize) {
 				console.log(`[ContextCraft] checkbox toggled; checkedPaths.size=${deps.getSelectionSize()}`);
 			}

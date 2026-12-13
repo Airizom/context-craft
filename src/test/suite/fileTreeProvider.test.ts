@@ -37,10 +37,15 @@ suite("FileTreeProvider", () => {
 		assert.strictEqual(shouldIgnore(uri("/tmp/proj/README.md")), false, "should not ignore root files");
 	});
 
-	function createWatcherHarness(workspaceRoot: string, listing: () => Array<[string, vscode.FileType]>) {
+	function createWatcherHarness(
+		workspaceRoot: string,
+		listing: () => Array<[string, vscode.FileType]>,
+		otherRoots: string[] = [],
+		isIgnored?: (root: string, relative: string) => boolean
+	) {
 		const handlers: Record<string, (uri: vscode.Uri) => void> = {};
 		const mock = createVsCodeMock({
-			workspaceFolders: [workspaceRoot],
+			workspaceFolders: [workspaceRoot, ...otherRoots],
 			fsOverrides: { readDirectory: async () => listing() }
 		});
 		(mock.workspace as any).createFileSystemWatcher = () => ({
@@ -52,10 +57,37 @@ suite("FileTreeProvider", () => {
 		const { FileTreeProvider: Provider } = proxyquireNoCallThru("../../tree/FileTreeProvider", {
 			vscode: mock
 		}) as typeof import("../../tree/FileTreeProvider");
-		let refreshes = 0;
-		const provider = new Provider(new Set(), { subscriptions: { push: () => {} } } as any, () => { refreshes++; });
-		return { provider, handlers, refreshCount: () => refreshes };
+		const refreshes: boolean[] = [];
+		const provider = new Provider(new Set(), { subscriptions: [] } as any, recount => refreshes.push(recount), isIgnored);
+		return { provider, handlers, refreshes, refreshCount: () => refreshes.length };
 	}
+
+	test("content changes only recount affected selections in the owning workspace", () => {
+		const { provider, handlers, refreshes } = createWatcherHarness("/ws", () => [], ["/ws/src/inner", "/other"],
+			(_root, rel) => rel.endsWith(".log"));
+		provider.checkedPaths.add(createMockUri("/ws/src").fsPath);
+		for (const file of ["/ws/src-other/a", "/ws/src/a.log", "/ws/src/inner/a", "/other/.gitignore", "/ws/README"]) {
+			handlers.change(createMockUri(file));
+		}
+		assert.deepStrictEqual(refreshes, []);
+		for (const file of ["/ws/src/changed", "/ws/src/dist/reincluded", "/ws/.gitignore"]) {
+			handlers.change(createMockUri(file));
+		}
+		assert.deepStrictEqual(refreshes, [true, true, true]);
+	});
+
+	test("structural changes refresh listings separately and detect replaced ancestors after selection changes", () => {
+		const { provider, handlers, refreshes } = createWatcherHarness("/ws", () => []);
+		provider.checkedPaths.add(createMockUri("/ws/src/folder/file").fsPath);
+		handlers.create(createMockUri("/ws/unrelated"));
+		handlers.delete(createMockUri("/ws/src"));
+		provider.checkedPaths.clear();
+		provider.checkedPaths.add(createMockUri("/ws/new/file").fsPath);
+		provider.refresh();
+		handlers.create(createMockUri("/ws/src"));
+		handlers.delete(createMockUri("/ws/new"));
+		assert.deepStrictEqual(refreshes, [false, true, false, true]);
+	});
 
 	for (const root of ["/tmp/proj", "/tmp/build/proj"]) {
 		test(`watcher events refresh an expanded build directory listing (workspace ${root})`, async () => {

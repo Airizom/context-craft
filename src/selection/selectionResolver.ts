@@ -56,10 +56,9 @@ export async function resolveSelectedFiles(
 	}
 	// Walk selections in a stable order so the status and clipboard use the same
 	// subset when different roots or directories compete for the last slots.
-	const counter = { count: 0 };
 	const files = new Set<string>();
 	for (const group of byRoot.values()) {
-		if (signal?.aborted || counter.count >= MAX_COLLECTED_FILES) {
+		if (signal?.aborted || files.size >= MAX_COLLECTED_FILES) {
 			break;
 		}
 		let ignoreParser: Awaited<ReturnType<typeof getIgnoreParser>>;
@@ -72,21 +71,14 @@ export async function resolveSelectedFiles(
 			continue;
 		}
 
-		for (const uri of dropCoveredSelections(group.uris)) {
-			if (signal?.aborted || counter.count >= MAX_COLLECTED_FILES) {
-				break;
-			}
-			try {
-				const collected = await collectFiles(uri, ignoreParser, group.root, signal, MAX_COLLECTED_FILES, counter);
-				for (const file of collected) {
-					files.add(file);
-				}
-			} catch (error) {
-				console.error("[ContextCraft] collectFiles failed for selection", uri.fsPath, error);
-			}
+		const collected = await collectFiles(
+			dropCoveredSelections(group.uris), ignoreParser, group.root, signal, MAX_COLLECTED_FILES - files.size
+		);
+		for (const file of collected) {
+			files.add(file);
 		}
 	}
-	if (counter.count >= MAX_COLLECTED_FILES) {
+	if (files.size >= MAX_COLLECTED_FILES) {
 		console.warn(`[ContextCraft] traversal reached the selection limit of ${MAX_COLLECTED_FILES} files`);
 	}
 	return Array.from(files);

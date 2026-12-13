@@ -3,7 +3,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { MAX_COLLECTED_FILES, MAX_COPY_PAYLOAD_CHARS, MAX_PREVIEW_BYTES } from "../constants";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
-import { countTokens } from "../services/tokenCounter";
+import { countTextTokens } from "../services/tokenCounter";
 import { isBinary } from "../utils/binary";
 import { escapeXmlAttribute } from "../utils/xml";
 
@@ -33,6 +33,48 @@ class XmlPayloadBuilder {
   join(): string {
     return this.chunks.join(os.EOL);
   }
+}
+
+interface CopyEntry {
+  xml: string;
+  tokens: number | undefined;
+}
+
+async function readCopyEntry(abs: string, root: string, indent: string): Promise<CopyEntry> {
+  const rel = path.relative(root, abs);
+  const name = escapeXmlAttribute(path.basename(rel));
+  const xmlPath = escapeXmlAttribute(rel.split(path.sep).join("/"));
+  const tag = `${indent}<file name="${name}" path="${xmlPath}"`;
+  const placeholder = (attrs: string) => ({ xml: `${tag} ${attrs}/>`, tokens: 0 });
+  const uri = vscode.Uri.file(abs);
+  let stats: vscode.FileStat;
+  try {
+    stats = await vscode.workspace.fs.stat(uri);
+  } catch {
+    return placeholder('error="true" comment="Error checking file size"');
+  }
+  if (stats.size > MAX_PREVIEW_BYTES) {
+    return placeholder('truncated="true"');
+  }
+  if (await isBinary(abs, stats)) {
+    return placeholder('binary="true"');
+  }
+
+  let bytes: Uint8Array;
+  try {
+    bytes = await vscode.workspace.fs.readFile(uri);
+  } catch {
+    return placeholder('error="true" comment="Error reading file"');
+  }
+  if (bytes.length > MAX_PREVIEW_BYTES) {
+    return placeholder('truncated="true"');
+  }
+  const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+  const escaped = text.replaceAll("]]>", "]]]]><![CDATA[>");
+  const xml = `${tag}><![CDATA[${escaped}]]></file>`;
+  // A failed estimate must not discard successfully read contents.
+  const tokens = await countTextTokens(abs, stats, text).catch(() => undefined);
+  return { xml, tokens };
 }
 
 export function registerCopySelectedCommand(
@@ -75,6 +117,7 @@ export function registerCopySelectedCommand(
         filesByWorkspace.get(workspaceKey)!.push(abs);
       }
 
+      let tokenCount: number | undefined = 0;
       const xmlChunks = new XmlPayloadBuilder(MAX_COPY_PAYLOAD_CHARS);
       try {
         xmlChunks.push("<code_files>");
@@ -88,56 +131,16 @@ export function registerCopySelectedCommand(
             xmlChunks.push(`  <workspace name="${escapeXmlAttribute(workspaceName)}" path="${escapeXmlAttribute(workspaceKey)}">`);
           }
 
-          for (const abs of files) {
-            const workspaceRootUri = workspaceFolder?.uri ?? workspaceFolders[0].uri;
-            const rel = path.relative(workspaceRootUri.fsPath, abs);
-            const fileName = path.basename(rel);
-            const xmlPath = rel.split(path.sep).join("/");
-            const indent = isMultiRoot ? "    " : "  ";
-            const fileAttrs = `name="${escapeXmlAttribute(fileName)}" path="${escapeXmlAttribute(xmlPath)}"`;
-
-            try {
-              const stats = await vscode.workspace.fs.stat(vscode.Uri.file(abs));
-              if (stats.size > MAX_PREVIEW_BYTES) {
-                xmlChunks.push(
-                  `${indent}<file ${fileAttrs} truncated="true"/>`
-                );
-                continue;
-              }
-            } catch (statError) {
-              console.error(
-                `Error stating file ${abs} for XML generation:`,
-                statError
-              );
-              xmlChunks.push(
-                `${indent}<file ${fileAttrs} error="true" comment="Error checking file size"/>`
-              );
-              continue;
+          // Limit buffered content and commit each batch in sorted order.
+          const indent = isMultiRoot ? "    " : "  ";
+          const batchSize = 8;
+          for (let start = 0; start < files.length; start += batchSize) {
+            const batch = files.slice(start, start + batchSize);
+            const entries = await Promise.all(batch.map(abs => readCopyEntry(abs, workspaceKey, indent)));
+            for (const { xml, tokens } of entries) {
+              xmlChunks.push(xml);
+              tokenCount = tokenCount === undefined || tokens === undefined ? undefined : tokenCount + tokens;
             }
-
-            if (await isBinary(abs)) {
-              xmlChunks.push(
-                `${indent}<file ${fileAttrs} binary="true"/>`
-              );
-              continue;
-            }
-
-            let bytes: Uint8Array;
-            try {
-              bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(abs));
-            } catch (readError) {
-              console.error(
-                `Error reading file ${abs} for XML generation:`,
-                readError
-              );
-              xmlChunks.push(
-                `${indent}<file ${fileAttrs} error="true" comment="Error reading file"/>`
-              );
-              continue;
-            }
-            const original = Buffer.from(bytes).toString("utf-8");
-            const escaped = original.replaceAll("]]>", "]]]]><![CDATA[>");
-            xmlChunks.push(`${indent}<file ${fileAttrs}><![CDATA[${escaped}]]></file>`);
           }
 
           // Close workspace tag only for multi-root
@@ -158,7 +161,7 @@ export function registerCopySelectedCommand(
         throw error;
       }
       const xmlPayload = xmlChunks.join();
-      const tokenCount = await countTokens(absoluteFiles);
+      const estimate = tokenCount === undefined ? "token estimate unavailable" : `${tokenCount} estimated content tokens`;
       await vscode.env.clipboard.writeText(xmlPayload);
       const limitNotice = absoluteFiles.length === MAX_COLLECTED_FILES
         ? ` File limit reached (${MAX_COLLECTED_FILES.toLocaleString()}).`
@@ -167,7 +170,7 @@ export function registerCopySelectedCommand(
         `Copied ${absoluteFiles.length} file${
           absoluteFiles.length === 1 ? "" : "s"
         } ` +
-          `as XML (${tokenCount} estimated content tokens).${limitNotice}`
+          `as XML (${estimate}).${limitNotice}`
       );
     })
   );

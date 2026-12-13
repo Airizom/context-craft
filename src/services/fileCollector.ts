@@ -1,71 +1,86 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import ignore from "ignore";
-import { createLimit } from "../utils/asyncLimit";
+import type ignore from "ignore";
+import { MAX_COLLECTED_FILES } from "../constants";
 
-const fsLimit = createLimit(24);
+const STAT_BATCH_SIZE = 24;
 
+interface Entry {
+	uri: vscode.Uri;
+	type?: vscode.FileType;
+}
+
+/**
+ * Read metadata in bounded batches, then consume results in depth-first order.
+ * Only regular files are trusted from listings. Recheck directories and links
+ * before descending, even on providers that omit the symbolic-link flag.
+ */
 export async function collectFiles(
-	uri: vscode.Uri,
+	selections: vscode.Uri | vscode.Uri[],
 	ignoreParser: ReturnType<typeof ignore>,
 	root: vscode.Uri,
 	signal?: AbortSignal,
-	maxFiles?: number,
-	counter?: { count: number }
+	maxFiles = MAX_COLLECTED_FILES
 ): Promise<string[]> {
-	if (signal?.aborted) {
-		return [];
-	}
-	// Nested workspace folders are collected separately with their own ignore rules.
-	if ((vscode.workspace.workspaceFolders?.length ?? 0) > 1 &&
-		vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath !== root.fsPath) {
-		return [];
-	}
-	const rel = path.relative(root.fsPath, uri.fsPath).split(path.sep).join("/");
-	const stat = await fsLimit(async () => vscode.workspace.fs.stat(uri));
-	// FileType is a bit set: links report Directory | SymbolicLink or File | SymbolicLink.
-	if ((stat.type & vscode.FileType.Directory) !== 0) {
-		if ((stat.type & vscode.FileType.SymbolicLink) !== 0) {
-			// Do not follow directory links; they can form cycles or point outside the workspace.
-			return [];
+	const files: string[] = [];
+	const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+	const stopped = () => signal?.aborted || files.length >= maxFiles;
+
+	async function inspect({ uri, type }: Entry) {
+		if (multiRoot && vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath !== root.fsPath) {
+			return;
 		}
-		const relDir = rel === "" ? undefined : `${rel}/`;
-		if (relDir && ignoreParser.ignores(relDir)) {
-			return [];
-		}
-		if (signal?.aborted) {
-			return [];
-		}
-		const children = await fsLimit(async () => vscode.workspace.fs.readDirectory(uri));
-		const out: string[] = [];
-		for (const [name] of children) {
-			if (signal?.aborted) {
-				break;
+		try {
+			if (type !== vscode.FileType.File) {
+				type = (await vscode.workspace.fs.stat(uri)).type;
 			}
-			if (maxFiles !== undefined && counter && counter.count >= maxFiles) {
-				// Soft stop when hitting cap; log once per traversal
-				if (counter.count === maxFiles) {
-					console.warn(`[ContextCraft] collectFiles hit cap maxFiles=${maxFiles}; stopping traversal`);
+			return { uri, type };
+		} catch (error) {
+			console.error("[ContextCraft] Unable to inspect selection", error);
+			return;
+		}
+	}
+
+	async function visit(length: number, entryAt: (index: number) => Entry): Promise<void> {
+		let offset = 0;
+		while (offset < length && !stopped()) {
+			const size = Math.min(STAT_BATCH_SIZE, length - offset, maxFiles - files.length);
+			const batch = Array.from({ length: size }, (_, i) => inspect(entryAt(offset + i)));
+			offset += size;
+			for (const entry of await Promise.all(batch)) {
+				if (stopped()) {
+					return;
 				}
-				break;
-			}
-			const childUri = vscode.Uri.joinPath(uri, name);
-			// Recurse directly; wrapping recursion in fsLimit can deadlock once depth exceeds the concurrency cap.
-			const nested = await collectFiles(childUri, ignoreParser, root, signal, maxFiles, counter);
-			if (nested.length) {
-				out.push(...nested);
+				if (!entry) {
+					continue;
+				}
+				const { uri, type } = entry;
+				const rel = path.relative(root.fsPath, uri.fsPath).split(path.sep).join("/");
+				if ((type & vscode.FileType.Directory) === 0) {
+					if (!rel || !ignoreParser.ignores(rel)) {
+						files.push(uri.fsPath);
+					}
+					continue;
+				}
+				if ((type & vscode.FileType.SymbolicLink) !== 0 || (rel && ignoreParser.ignores(rel + "/"))) {
+					continue;
+				}
+				let children: [string, vscode.FileType][];
+				try {
+					children = await vscode.workspace.fs.readDirectory(uri);
+				} catch (error) {
+					console.error("[ContextCraft] Unable to read directory", error);
+					continue;
+				}
+				await visit(children.length, i => ({
+					uri: vscode.Uri.joinPath(uri, children[i][0]),
+					type: children[i][1]
+				}));
 			}
 		}
-		return out;
 	}
-	if (rel !== "" && ignoreParser.ignores(rel)) {
-		return [];
-	}
-	if (maxFiles !== undefined && counter) {
-		if (counter.count >= maxFiles) {
-			return [];
-		}
-		counter.count++;
-	}
-	return [uri.fsPath];
+
+	const uris = Array.isArray(selections) ? selections : [selections];
+	await visit(uris.length, i => ({ uri: uris[i] }));
+	return files;
 }

@@ -60,6 +60,28 @@ suite("countTokens()", () => {
 		assert.strictEqual(actualTokenCount, expectedTokenCount);
 	});
 
+	test("a tokenizer failure skips only that file and is retried on the next scan", async () => {
+		const other = path.join(tempRoot, "other.txt");
+		await fs.writeFile(other, "other");
+		let attempts = 0;
+		const { countTokens: scan } = proxyquireNoCallThru("../../services/tokenCounter", {
+			vscode: vscodeMock,
+			"../utils/binary": binaryModule,
+			"./tokenizer": {
+				tokenize: async (text: string) => {
+					if (text === "other" && ++attempts === 1) {
+						throw new Error("Tokenizer failed");
+					}
+					return 3;
+				}
+			}
+		}) as typeof import("../../services/tokenCounter");
+
+		assert.strictEqual(await scan([other, tempFile]), 3);
+		assert.strictEqual(await scan([other, tempFile]), 6);
+		assert.strictEqual(attempts, 2);
+	});
+
 	test("caches results until the file changes", async function () {
 		this.timeout(3000);
 		const cacheFile: string = path.join(tempRoot, "cache-probe.txt");

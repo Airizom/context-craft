@@ -4,7 +4,7 @@ import * as bulkSelection from "../../commands/bulkSelection";
 
 const proxyquireNoCallThru = proxyquire.noCallThru();
 
-function loadCommand(gitExports: unknown) {
+function loadCommand(gitExports: unknown, stat: (uri: { fsPath: string }) => Promise<unknown> = async () => ({})) {
 	let handler: (() => Promise<void>) | undefined;
 	const warnings: string[] = [];
 	const infos: string[] = [];
@@ -25,7 +25,7 @@ function loadCommand(gitExports: unknown) {
 		},
 		FileSystemError: class extends Error {},
 		workspace: {
-			fs: { stat: async () => ({}) },
+			fs: { stat },
 			getWorkspaceFolder: (uri: { fsPath: string }) =>
 				uri.fsPath.startsWith("/workspace/") ? { uri: { fsPath: "/workspace" } } : undefined
 		}
@@ -93,6 +93,30 @@ suite("Select Git Changes command", () => {
 });
 
 suite("Select Git Changes concurrency", () => {
+	test("filters outside paths first and limits in-flight stats while preserving Git order", async () => {
+		const files = Array.from({ length: 80 }, (_, i) => `/workspace/${i}.ts`);
+		const changes = [...files, "/outside/file"].map(fsPath => ({ uri: { fsPath } }));
+		const calls: string[] = [];
+		let active = 0;
+		let peak = 0;
+		const { handler, checkedPaths, infos } = loadCommand({
+			getAPI: () => ({ repositories: [{ state: { workingTreeChanges: changes, indexChanges: [], mergeChanges: [] } }] })
+		}, async uri => {
+			calls.push(uri.fsPath);
+			peak = Math.max(peak, ++active);
+			if (uri.fsPath === files[0]) {
+				await new Promise(resolve => setImmediate(resolve));
+			}
+			active--;
+			return {};
+		});
+		await handler();
+		assert.deepStrictEqual(calls, files);
+		assert.deepStrictEqual([...checkedPaths], files);
+		assert.ok(peak > 1 && peak <= 24);
+		assert.match(infos[0], /1 outside current workspace/);
+	});
+
 	test("pending Git selection does not undo a later Unselect All", async () => {
 		const handlers = new Map<string, () => Promise<void>>();
 		let releaseStat: () => void = () => {};

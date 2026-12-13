@@ -28,21 +28,48 @@ function loadController(
 		vscode: vscodeMock,
 		"../tree/FileTreeProvider": {}
 	}) as typeof import("../../app/refreshController");
+	const refresh = sinon.spy();
 	const controller = createRefreshController({
-		fileTreeProvider: { refresh: () => {}, checkedPaths: new Set(["a"]) } as never,
+		fileTreeProvider: { refresh, checkedPaths: new Set(["a"]) } as never,
 		resolveSelectedFiles,
 		countTokens,
 		statusUi: ui.statusUi,
 		pruneSelectionsOutsideWorkspace: () => false,
 		persistSelections: async () => {}
 	});
-	return { controller, ...ui };
+	return { controller, refresh, ...ui };
 }
 
 function assertNotCalculating(statusBar: { text: string }, treeView: { message?: string }) {
 	assert.ok(!statusBar.text.includes("Calculating"), `status bar still calculating: ${statusBar.text}`);
 	assert.ok(!treeView.message?.includes("Calculating"), `tree message still calculating: ${treeView.message}`);
 }
+
+suite("Watcher scheduling", () => {
+	test("tree-only events preserve pending counts and never start another scan", async () => {
+		const clock = sinon.useFakeTimers();
+		try {
+			const resolve = sinon.stub().resolves([]);
+			const { controller, refresh } = loadController(resolve, async () => 0);
+			controller.scheduleWatcherRefresh(true);
+			await clock.tickAsync(100);
+			controller.scheduleWatcherRefresh(false);
+			await clock.tickAsync(100);
+			assert.strictEqual(resolve.callCount, 1);
+			assert.strictEqual(refresh.callCount, 1);
+			controller.scheduleWatcherRefresh(false);
+			await clock.tickAsync(200);
+			assert.strictEqual(resolve.callCount, 1);
+			assert.strictEqual(refresh.callCount, 2);
+			controller.scheduleWatcherRefresh(true);
+			controller.dispose();
+			await clock.tickAsync(200);
+			assert.strictEqual(resolve.callCount, 1);
+		} finally {
+			clock.restore();
+		}
+	});
+});
 
 suite("createRefreshController() failure handling", () => {
 	test("leaves Calculating when file resolution rejects", async () => {

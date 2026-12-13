@@ -1,5 +1,6 @@
 import * as fs from "fs/promises";
 import * as vscode from "vscode";
+import { MAX_COLLECTED_FILES } from "../constants";
 import { evictOldestCacheEntries } from "./cache";
 
 interface BinaryCacheEntry {
@@ -8,13 +9,8 @@ interface BinaryCacheEntry {
 	size: number;
 }
 
-const MAX_BINARY_CACHE_SIZE = 5000;
 const BINARY_SNIFF_BYTES = 512;
 const isBinaryCache = new Map<string, BinaryCacheEntry>();
-
-function evictOldestBinaryCacheEntries() {
-	evictOldestCacheEntries(isBinaryCache, MAX_BINARY_CACHE_SIZE);
-}
 
 async function hasNulInPrefix(absPath: string): Promise<boolean> {
 	const handle = await fs.open(absPath, "r");
@@ -27,11 +23,9 @@ async function hasNulInPrefix(absPath: string): Promise<boolean> {
 	}
 }
 
-export async function isBinary(absPath: string): Promise<boolean> {
-	let stats: vscode.FileStat | undefined;
-
+export async function isBinary(absPath: string, stats?: vscode.FileStat): Promise<boolean> {
 	try {
-		stats = await vscode.workspace.fs.stat(vscode.Uri.file(absPath));
+		stats ??= await vscode.workspace.fs.stat(vscode.Uri.file(absPath));
 		const cached = isBinaryCache.get(absPath);
 		if (cached && cached.mtime === stats.mtime && cached.size === stats.size) {
 			return cached.isBinary;
@@ -45,7 +39,7 @@ export async function isBinary(absPath: string): Promise<boolean> {
 
 		if (stats) {
 			isBinaryCache.set(absPath, { isBinary: result, mtime: stats.mtime, size: stats.size });
-			evictOldestBinaryCacheEntries();
+			evictOldestCacheEntries(isBinaryCache, MAX_COLLECTED_FILES);
 		}
 		return result;
 	} catch {

@@ -6,20 +6,23 @@ import { createRefreshController } from "./app/refreshController";
 import { createStatusUi } from "./app/statusUi";
 import { registerTreeViewFocus } from "./app/treeViewFocus";
 import { STATE_KEY_SELECTED } from "./constants";
-import { toggleSelection } from "./selection/selectionLogic";
+import { toggleSelections } from "./selection/selectionLogic";
 import { pruneSelectionsOutsideWorkspace, resolveSelectedFiles } from "./selection/selectionResolver";
+import { ignoreParserCache } from "./services/ignoreParser";
+import { disposeTokenizer } from "./services/tokenizer";
 import { countTokens } from "./services/tokenCounter";
 import { FileTreeProvider } from "./tree/FileTreeProvider";
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-	let debouncedRefreshAndUpdate: () => void = () => {};
+	let scheduleWatcherRefresh: (recount: boolean) => void = () => {};
 
 	const persisted: string[] =
 		context.workspaceState.get<string[]>(STATE_KEY_SELECTED) ?? [];
 	const fileTreeProvider = new FileTreeProvider(
 		new Set(persisted),
 		context,
-		() => debouncedRefreshAndUpdate()
+		recount => scheduleWatcherRefresh(recount),
+		(root, relative) => ignoreParserCache.get(root)?.parser.ignores(relative) ?? false
 	);
 
 	const treeView = vscode.window.createTreeView("contextCraftFileBrowser", {
@@ -39,7 +42,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		pruneSelectionsOutsideWorkspace,
 		persistSelections: () => updateSelectedPaths(context, fileTreeProvider)
 	});
-	debouncedRefreshAndUpdate = refreshController.debouncedRefreshAndUpdate;
+	scheduleWatcherRefresh = refreshController.scheduleWatcherRefresh;
+	context.subscriptions.push(refreshController);
 
 	registerCommands(context, {
 		fileTreeProvider,
@@ -50,7 +54,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const handleCheckboxChange = createCheckboxHandler({
 		provider: fileTreeProvider,
 		checkedState: vscode.TreeItemCheckboxState.Checked,
-		toggleSelection,
+		toggleSelections,
 		persistSelections: () => updateSelectedPaths(context, fileTreeProvider),
 		refresh: () => refreshController.refreshAndUpdate(),
 		getSelectionSize: () => fileTreeProvider.checkedPaths.size
@@ -60,10 +64,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 	registerTreeViewFocus(context, treeView);
 
-	debouncedRefreshAndUpdate();
+	refreshController.debouncedRefreshAndUpdate();
 
 	context.subscriptions.push(
-		vscode.workspace.onDidChangeWorkspaceFolders(() => {
+		vscode.workspace.onDidChangeWorkspaceFolders(event => {
+			for (const folder of event.removed) {
+				ignoreParserCache.delete(folder.uri.fsPath);
+			}
 			// A directory may have moved between a cached listing and the top level.
 			fileTreeProvider.invalidateFileSystemCache();
 			void refreshController.handleWorkspaceFoldersChanged();
@@ -72,5 +79,5 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 }
 
 export function deactivate(): void {
-	// noop
+	disposeTokenizer();
 }

@@ -7,7 +7,7 @@ import { createCheckboxHandler } from "../../app/checkboxHandler";
 
 const proxyquireNoCallThru = proxyquire.noCallThru();
 const vscodeMock = createVsCodeMock();
-const { toggleSelection } = proxyquireNoCallThru("../../selection/selectionLogic", {
+const { toggleSelections } = proxyquireNoCallThru("../../selection/selectionLogic", {
 	vscode: vscodeMock,
 	"../tree/FileTreeProvider": { FileTreeProvider: class {} }
 }) as typeof import("../../selection/selectionLogic");
@@ -43,7 +43,7 @@ suite("createCheckboxHandler()", () => {
 		const handler = createCheckboxHandler({
 			provider: provider as any,
 			checkedState: CHECKED,
-			toggleSelection: toggleSelection as any,
+			toggleSelections: toggleSelections as any,
 			persistSelections: async () => { persisted.push(Array.from(provider.checkedPaths).sort()); },
 			refresh: async () => { refreshes++; }
 		});
@@ -51,6 +51,50 @@ suite("createCheckboxHandler()", () => {
 			handler({ items: items.map(([p, s]) => [createMockUri(p), s]) } as any);
 		return { fire, persisted, refreshCount: () => refreshes };
 	}
+
+	test("checks a large sibling batch with one parent lookup and persists once", async () => {
+		const files = Array.from({ length: 1000 }, (_, i) => path.join(folder, String(i)));
+		const provider = new MockFileTreeProvider({ [folder]: files });
+		const getChildren = provider.getChildren.bind(provider);
+		let lookups = 0;
+		provider.getChildren = parent => { lookups++; return getChildren(parent); };
+		const { fire, persisted, refreshCount } = createHarness(provider);
+		await fire(files.map(file => [file, CHECKED]));
+		assert.strictEqual(lookups, 1);
+		assert.strictEqual(persisted.length, 1);
+		assert.strictEqual(refreshCount(), 1);
+		assert.deepStrictEqual([...provider.checkedPaths], [...files, folder]);
+	});
+
+	test("preserves parent/child order and direction changes within one event", async () => {
+		const provider = new MockFileTreeProvider(map);
+		const { fire } = createHarness(provider);
+		await fire([[folder, CHECKED], [fileA, UNCHECKED], [fileB, UNCHECKED], [fileA, CHECKED]]);
+		assert.deepStrictEqual([...provider.checkedPaths].sort(), [fileA, fileC]);
+	});
+
+	test("restores saved parent ordering after first checking an implicit child", async () => {
+		const provider = new MockFileTreeProvider({ [folder]: [fileA, fileB, fileC] });
+		provider.checkedPaths.add(folder);
+		const { fire } = createHarness(provider);
+		await fire([[fileC, CHECKED], [fileB, CHECKED], [fileA, CHECKED]]);
+		assert.deepStrictEqual([...provider.checkedPaths], [fileC, fileB, fileA, folder]);
+	});
+
+	test("a failed later group restores the complete saved selection", async () => {
+		const provider = new MockFileTreeProvider(map);
+		provider.checkedPaths.add(fileA);
+		const getChildren = provider.getChildren.bind(provider);
+		provider.getChildren = async parent => {
+			if (parent.fsPath === folder) {
+				throw new Error("unavailable");
+			}
+			return getChildren(parent);
+		};
+		const { persisted, fire } = createHarness(provider);
+		await fire([[folder, CHECKED], [fileB, UNCHECKED]]);
+		assert.deepStrictEqual(persisted, [[fileA]]);
+	});
 
 	test("unchecking two children of a selected folder in one event keeps only the remaining sibling", async () => {
 		const provider = new DeferredFirstLookupProvider(map);

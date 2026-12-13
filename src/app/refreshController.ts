@@ -3,7 +3,8 @@ import { debounce } from "../utils/debounce";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
 import type { StatusUi } from "./statusUi";
 
-export interface RefreshController {
+export interface RefreshController extends vscode.Disposable {
+	scheduleWatcherRefresh: (recount: boolean) => void;
 	refreshAndUpdate: () => Promise<void>;
 	debouncedRefreshAndUpdate: () => void;
 	handleWorkspaceFoldersChanged: () => Promise<void>;
@@ -31,11 +32,17 @@ export function createRefreshController(options: RefreshControllerOptions): Refr
 	let currentAbort: AbortController | undefined;
 	let refreshSeq = 0;
 
+	let disposed = false;
+	const refreshTree = debounce(() => fileTreeProvider.refresh(), 200);
+
 	const refreshAndUpdate = async () => {
+		if (disposed) {
+			return;
+		}
+		refreshTree.cancel();
+		debouncedRefreshAndUpdate.cancel();
 		const mySeq = ++refreshSeq;
-		try {
-			currentAbort?.abort();
-		} catch {}
+		currentAbort?.abort();
 		currentAbort = new AbortController();
 		fileTreeProvider.refresh();
 		const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
@@ -95,6 +102,21 @@ export function createRefreshController(options: RefreshControllerOptions): Refr
 	return {
 		refreshAndUpdate,
 		debouncedRefreshAndUpdate,
+		scheduleWatcherRefresh(recount) {
+			// Unrelated tree events must never postpone or cancel a pending count.
+			if (recount) {
+				debouncedRefreshAndUpdate();
+			} else {
+				refreshTree();
+			}
+		},
+		dispose() {
+			disposed = true;
+			refreshSeq++;
+			refreshTree.cancel();
+			debouncedRefreshAndUpdate.cancel();
+			currentAbort?.abort();
+		},
 		handleWorkspaceFoldersChanged
 	};
 }
