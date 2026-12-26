@@ -6,6 +6,8 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-26
+
 - **Copy Selected** writes XML without waiting for tokenization and includes a token estimate when matching counts are cached.
 - Saving a selected file updates its token count without rescanning the whole selection. Scans and copies reuse file metadata and check for binary content during the same read.
 - Updated the tokenizer for long repetitive inputs and added a five-second timeout per file.
