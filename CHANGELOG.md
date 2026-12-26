@@ -6,6 +6,11 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+- **Copy Selected** writes XML without waiting for tokenization and includes a token estimate when matching counts are cached.
+- Saving a selected file updates its token count without rescanning the whole selection. Scans and copies reuse file metadata and check for binary content during the same read.
+- Updated the tokenizer for long repetitive inputs and added a five-second timeout per file.
+- Large checkbox batches use an index for descendant selections. The tree caches root listings, refreshes affected folders, and limits memory used by file and ignore caches.
+
 ## [1.4.3] - 2026-12-13
 
 - Token counting now runs in a background worker. Unrelated file changes no longer restart the count.

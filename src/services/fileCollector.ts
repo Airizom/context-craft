@@ -1,6 +1,5 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import type ignore from "ignore";
 import { MAX_COLLECTED_FILES } from "../constants";
 
 const STAT_BATCH_SIZE = 24;
@@ -17,10 +16,11 @@ interface Entry {
  */
 export async function collectFiles(
 	selections: vscode.Uri | vscode.Uri[],
-	ignoreParser: ReturnType<typeof ignore>,
+	ignoreParser: { ignores(relative: string): boolean },
 	root: vscode.Uri,
 	signal?: AbortSignal,
-	maxFiles = MAX_COLLECTED_FILES
+	maxFiles = MAX_COLLECTED_FILES,
+	metadata?: Map<string, vscode.FileStat>
 ): Promise<string[]> {
 	const files: string[] = [];
 	const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
@@ -32,7 +32,8 @@ export async function collectFiles(
 		}
 		try {
 			if (type !== vscode.FileType.File) {
-				type = (await vscode.workspace.fs.stat(uri)).type;
+				const stats = await vscode.workspace.fs.stat(uri);
+				return { uri, type: stats.type, stats };
 			}
 			return { uri, type };
 		} catch (error) {
@@ -59,6 +60,9 @@ export async function collectFiles(
 				if ((type & vscode.FileType.Directory) === 0) {
 					if (!rel || !ignoreParser.ignores(rel)) {
 						files.push(uri.fsPath);
+						if (entry.stats) {
+							metadata?.set(uri.fsPath, entry.stats);
+						}
 					}
 					continue;
 				}

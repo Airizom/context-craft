@@ -58,9 +58,56 @@ suite("FileTreeProvider", () => {
 			vscode: mock
 		}) as typeof import("../../tree/FileTreeProvider");
 		const refreshes: boolean[] = [];
-		const provider = new Provider(new Set(), { subscriptions: [] } as any, recount => refreshes.push(recount), isIgnored);
-		return { provider, handlers, refreshes, refreshCount: () => refreshes.length };
+		const events: unknown[][] = [];
+		const provider = new Provider(new Set(), { subscriptions: [] } as any, (...args) => {
+			events.push(args);
+			refreshes.push(args[0]);
+		}, isIgnored);
+		return { provider, handlers, refreshes, events, refreshCount: () => refreshes.length };
 	}
+
+	test("single-root listings survive saves and ignored churn, and reload on structural changes", async () => {
+		let reads = 0;
+		const { provider, handlers } = createWatcherHarness("/ws", () => {
+			reads++;
+			return [["a", 1]];
+		});
+		await provider.getChildren();
+		handlers.change(createMockUri("/ws/a"));
+		for (let i = 0; i < 2000; i++) {
+			handlers.create(createMockUri(`/ws/dist/chunk-${i}`));
+		}
+		assert.strictEqual(provider["pendingSubtreeInvalidations"].size, 0);
+		await provider.getChildren();
+		assert.strictEqual(reads, 1);
+		handlers.create(createMockUri("/ws/b"));
+		await provider.getChildren();
+		assert.strictEqual(reads, 2);
+	});
+
+	test("watcher sends file saves separately from rule changes and cached parent refreshes", async () => {
+		const { provider, handlers, events } = createWatcherHarness("/ws", () => [["a", 1]]);
+		const parent = createMockUri("/ws/src");
+		provider.checkedPaths.add(parent.fsPath);
+		await provider.getChildren(parent);
+		const file = createMockUri("/ws/src/a");
+		handlers.change(file);
+		handlers.change(createMockUri("/ws/.gitignore"));
+		handlers.delete(file);
+		assert.deepStrictEqual(events, [[true, file.fsPath], [true, undefined], [true, undefined, parent]]);
+	});
+
+	test("limits retained listings by total entries and evicts their oldest types", async () => {
+		const listing: [string, vscode.FileType][] = Array.from({ length: 1000 }, (_, i) => [String(i), 1]);
+		const { provider } = createWatcherHarness("/ws", () => listing);
+		for (let i = 0; i < 51; i++) {
+			await provider.getChildren(createMockUri(`/ws/folder${i}`));
+		}
+		assert.ok(provider.kindCache.size <= 50000);
+		assert.ok(provider.childrenCache.size <= 50);
+		assert.ok(!provider.childrenCache.has(createMockUri("/ws/folder0").fsPath));
+		assert.ok(provider.childrenCache.has(createMockUri("/ws/folder50").fsPath));
+	});
 
 	test("content changes only recount affected selections in the owning workspace", () => {
 		const { provider, handlers, refreshes } = createWatcherHarness("/ws", () => [], ["/ws/src/inner", "/other"],

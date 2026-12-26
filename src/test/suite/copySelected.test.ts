@@ -32,7 +32,7 @@ suite("Copy Selected command", () => {
 				workspaceFolders: [workspaceFolder],
 				getWorkspaceFolder: () => workspaceFolder,
 				fs: {
-					stat: async () => ({ size: 10, mtime: 1 }),
+					stat: async () => ({ size: Buffer.byteLength("hello ]]> world"), mtime: 1 }),
 					readFile: async (uri: { fsPath: string }) => {
 						if (uri.fsPath === bad) {
 							throw new Error("ENOENT");
@@ -47,8 +47,7 @@ suite("Copy Selected command", () => {
 			vscode: vscodeMock,
 			"../constants": { MAX_PREVIEW_BYTES: 1024, MAX_COPY_PAYLOAD_CHARS: 1_000_000, MAX_COLLECTED_FILES: 2 },
 			"../tree/FileTreeProvider": {},
-			"../services/tokenCounter": { countTextTokens: async () => 1 },
-			"../utils/binary": { isBinary: async () => false }
+			"../services/tokenCounter": { cachedCount: () => 1 }
 		}) as typeof import("../../commands/copySelected");
 
 		registerCopySelectedCommand(
@@ -74,10 +73,10 @@ suite("Copy Selected command", () => {
 		const files = names.map(name => path.join(root, name));
 		const stats: string[] = [];
 		const reads: string[] = [];
-		let failEstimate = false;
+		let cacheMiss = false;
 		const counted: string[] = [];
 		const messages: string[] = [];
-		const metadata = { size: 20, mtime: 1, ctime: 1, type: 1 };
+		const metadata = { size: Buffer.byteLength("a.txt ]]>"), mtime: 1, ctime: 1, type: 1 };
 		let handler!: () => Promise<void>;
 		let clipboard = "";
 		const mock = createVsCodeMock({
@@ -92,7 +91,7 @@ suite("Copy Selected command", () => {
 					if (uri.fsPath === files[0]) {
 						await new Promise(resolve => setImmediate(resolve));
 					}
-					return Buffer.from(path.basename(uri.fsPath) + " ]]>");
+					return uri.fsPath === files[1] ? Buffer.from([0]) : Buffer.from(path.basename(uri.fsPath) + " ]]>");
 				}
 			}
 		});
@@ -103,24 +102,20 @@ suite("Copy Selected command", () => {
 				env: { clipboard: { writeText: async (xml: string) => { clipboard = xml; } } },
 				window: { showInformationMessage: (message: string) => messages.push(message) }
 			},
-			"../services/tokenCounter": { countTextTokens: async (_: string, info: unknown, text: string) => {
+			"../services/tokenCounter": { cachedCount: (file: string, info: unknown) => {
 				assert.strictEqual(info, metadata);
-				if (failEstimate) {
-					throw new Error("Tokenizer unavailable");
-				}
-				counted.push(text);
-				return 3;
-			} },
-			"../utils/binary": { isBinary: async (file: string, info: unknown) => {
-				assert.strictEqual(info, metadata);
-				return file === files[1];
+				counted.push(file);
+				return cacheMiss ? undefined : 3;
 			} }
 		}) as typeof import("../../commands/copySelected");
-		registerCopySelectedCommand({ subscriptions: [] } as never, {} as never, async () => [...files].reverse());
+		registerCopySelectedCommand({ subscriptions: [] } as never, {} as never, async (_, collected) => {
+			collected?.set(files[0], metadata);
+			return [...files].reverse();
+		});
 		await handler();
-		assert.deepStrictEqual(stats, files);
-		assert.deepStrictEqual(reads, [files[0], files[3]]);
-		assert.deepStrictEqual(counted.sort(), ["a.txt ]]>", "d.txt ]]>"]);
+		assert.deepStrictEqual(stats, files.slice(1));
+		assert.deepStrictEqual(reads, [files[0], files[1], files[3]]);
+		assert.deepStrictEqual(counted.sort(), [files[0], files[3]]);
 		assert.deepStrictEqual([...clipboard.matchAll(/<file name="([^"]+)"/g)].map(m => m[1]), names);
 		assert.match(clipboard, /b.bin" binary="true"/);
 		assert.match(clipboard, /c.big" truncated="true"/);
@@ -128,7 +123,7 @@ suite("Copy Selected command", () => {
 
 		const expected = clipboard;
 		clipboard = "";
-		failEstimate = true;
+		cacheMiss = true;
 		await handler();
 		assert.strictEqual(clipboard, expected);
 		assert.match(messages[1], /token estimate unavailable/);
@@ -173,8 +168,7 @@ suite("Copy Selected command", () => {
 			// but all three together exceed it.
 			"../constants": { MAX_PREVIEW_BYTES: 1024, MAX_COPY_PAYLOAD_CHARS: 300 },
 			"../tree/FileTreeProvider": {},
-			"../services/tokenCounter": { countTextTokens: async () => 1 },
-			"../utils/binary": { isBinary: async () => false }
+			"../services/tokenCounter": { cachedCount: () => 1 }
 		}) as typeof import("../../commands/copySelected");
 
 		registerCopySelectedCommand(

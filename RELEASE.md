@@ -9,7 +9,7 @@ Start from a clean, up-to-date `master` branch with push access to `origin`. Che
 1. Run `npm version X.Y.Z --no-git-tag-version` to update `package.json` and the root version entries in `package-lock.json`.
 2. Update the version badge in [README.md](./README.md). Check that the documented VS Code minimum matches `engines.vscode`.
 3. Move the relevant [changelog](./CHANGELOG.md) entries into a dated section below `[Unreleased]`. Use the release date in YYYY-MM-DD format.
-4. Install dependencies and run the full suite with Node.js 22.
+4. Install dependencies and run the full suite with Node.js 26 LTS.
 
 ```bash
 npm ci

@@ -1,10 +1,10 @@
 import * as vscode from "vscode";
 import { debounce } from "../utils/debounce";
-import { FileTreeProvider } from "../tree/FileTreeProvider";
+import type { FileTreeProvider } from "../tree/FileTreeProvider";
 import type { StatusUi } from "./statusUi";
 
 export interface RefreshController extends vscode.Disposable {
-	scheduleWatcherRefresh: (recount: boolean) => void;
+	scheduleWatcherRefresh: (recount: boolean, changedFile?: string, parent?: vscode.Uri) => void;
 	refreshAndUpdate: () => Promise<void>;
 	debouncedRefreshAndUpdate: () => void;
 	handleWorkspaceFoldersChanged: () => Promise<void>;
@@ -12,111 +12,192 @@ export interface RefreshController extends vscode.Disposable {
 
 export interface RefreshControllerOptions {
 	fileTreeProvider: FileTreeProvider;
-	resolveSelectedFiles: (fileTree: FileTreeProvider, root?: vscode.Uri, signal?: AbortSignal) => Promise<string[]>;
-	countTokens: (paths: string[], signal?: AbortSignal) => Promise<number>;
+	resolveSelectedFiles: typeof import("../selection/selectionResolver").resolveSelectedFiles;
+	countTokens: typeof import("../services/tokenCounter").countTokens;
 	statusUi: StatusUi;
 	pruneSelectionsOutsideWorkspace: (fileTreeProvider: FileTreeProvider) => boolean;
 	persistSelections: () => Promise<void>;
 }
 
 export function createRefreshController(options: RefreshControllerOptions): RefreshController {
-	const {
-		fileTreeProvider,
-		resolveSelectedFiles,
-		countTokens,
-		statusUi,
-		pruneSelectionsOutsideWorkspace,
-		persistSelections
-	} = options;
-
+	const { fileTreeProvider, resolveSelectedFiles, countTokens, statusUi } = options;
 	let currentAbort: AbortController | undefined;
-	let refreshSeq = 0;
-
 	let disposed = false;
-	const refreshTree = debounce(() => fileTreeProvider.refresh(), 200);
+	let updating = false;
+	let contributions = new Map<string, number | undefined>();
+	let total = 0;
+	let missing = 0;
+	const dirty = new Set<string>();
+	const parents = new Set<vscode.Uri>();
+	let refreshAll = false;
 
-	const refreshAndUpdate = async () => {
+	function flushTree() {
+		if (refreshAll) {
+			fileTreeProvider.refresh();
+		} else if (parents.size) {
+			fileTreeProvider.refreshMany([...parents]);
+		}
+		parents.clear();
+		refreshAll = false;
+	}
+	const refreshTree = debounce(flushTree, 200);
+
+	// Only update a completed snapshot. Keep events arriving during a scan for
+	// the next pass, including a second save of the same file.
+	const recountChanges = debounce(async () => {
+		const signal = currentAbort?.signal;
+		if (!signal || signal.aborted || !dirty.size) {
+			return;
+		}
+		updating = true;
+		const files = [...dirty];
+		dirty.clear();
+		const updates = new Map<string, number | undefined>();
+		try {
+			const tokens = await countTokens(files, signal, { contributions: updates, forceRead: true });
+			if (signal.aborted) {
+				return;
+			}
+			for (const [file, count] of updates) {
+				const previous = contributions.get(file);
+				total -= previous ?? 0;
+				missing += Number(count === undefined) - Number(previous === undefined);
+				contributions.set(file, count);
+			}
+			total += tokens;
+			statusUi.updateCounts(contributions.size, total, missing);
+		} catch (error) {
+			if (!signal.aborted) {
+				console.error("[ContextCraft] Incremental recount failed", error);
+				debouncedRefreshAndUpdate();
+			}
+		} finally {
+			finishUpdate(signal);
+		}
+	}, 200);
+
+	function finishUpdate(signal: AbortSignal) {
+		if (!signal.aborted) {
+			updating = false;
+			if (dirty.size) {
+				recountChanges();
+			}
+		}
+	}
+
+	function cancelScan() {
+		currentAbort?.abort();
+		recountChanges.cancel();
+		updating = false;
+		dirty.clear();
+		contributions = new Map();
+	}
+
+	const runFullScan = async () => {
 		if (disposed) {
 			return;
 		}
+		fullScan.cancel();
 		refreshTree.cancel();
-		debouncedRefreshAndUpdate.cancel();
-		const mySeq = ++refreshSeq;
-		currentAbort?.abort();
-		currentAbort = new AbortController();
-		fileTreeProvider.refresh();
-		const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
-		if (!hasWorkspace) {
+		cancelScan();
+		flushTree();
+		if (!vscode.workspace.workspaceFolders?.length) {
 			statusUi.setNoWorkspace();
 			return;
 		}
-
-		const checkedCount = fileTreeProvider.checkedPaths.size;
-		console.log(`[ContextCraft] refresh start seq=${mySeq} checked=${checkedCount}`);
-		statusUi.setCalculating(checkedCount > 0 ? `${checkedCount} selected` : undefined);
-		const signal = currentAbort.signal;
+		currentAbort = new AbortController();
+		const { signal } = currentAbort;
+		const checked = fileTreeProvider.checkedPaths.size;
+		statusUi.setCalculating(checked ? `${checked} selected` : undefined);
 		try {
-			const t0 = Date.now();
-			const resolvedFiles = await resolveSelectedFiles(fileTreeProvider, undefined, signal);
-			if (mySeq !== refreshSeq) {
+			const metadata = new Map<string, vscode.FileStat>();
+			const files = await resolveSelectedFiles(fileTreeProvider, metadata, signal);
+			if (signal.aborted) {
 				return;
 			}
-			const t1 = Date.now();
-			console.log(`[ContextCraft] resolveSelectedFiles seq=${mySeq} files=${resolvedFiles.length} in ${t1 - t0}ms`);
-			const filesCount = resolvedFiles.length;
-			const t2 = Date.now();
-			const tokens = await countTokens(resolvedFiles, signal);
-			if (mySeq !== refreshSeq) {
+			// Once membership is known, queue saves during the initial count
+			// instead of repeatedly starting traversal from scratch.
+			updating = true;
+			for (const file of files) {
+				contributions.set(file, 0);
+			}
+			const tokens = await countTokens(files, signal, { metadata, contributions });
+			if (signal.aborted) {
 				return;
 			}
-			const t3 = Date.now();
-			console.log(`[ContextCraft] countTokens seq=${mySeq} totalTokens=${tokens} in ${t3 - t2}ms (total ${t3 - t0}ms)`);
-			statusUi.updateCounts(filesCount, tokens);
+			total = tokens;
+			missing = 0;
+			for (const count of contributions.values()) {
+				if (count === undefined) {
+					missing++;
+				}
+			}
+			statusUi.updateCounts(files.length, total, missing);
 		} catch (error) {
-			if (mySeq !== refreshSeq) {
-				return;
+			if (!signal.aborted) {
+				console.error("[ContextCraft] Refresh failed", error);
+				cancelScan();
+				statusUi.setError();
 			}
-			console.error(`[ContextCraft] refresh failed seq=${mySeq}`, error);
-			statusUi.setError();
-		}
-	};
-
-	const debouncedRefreshAndUpdate = debounce(refreshAndUpdate, 200);
-
-	const handleWorkspaceFoldersChanged = async () => {
-		console.log("[ContextCraft] Workspace folders changed, pruning selections and refreshing tree");
-		const selectionsPruned = pruneSelectionsOutsideWorkspace(fileTreeProvider);
-		try {
-			if (selectionsPruned) {
-				await persistSelections();
-			}
-		} catch (error) {
-			// The event listener discards this promise, so report here instead of rejecting.
-			console.error("[ContextCraft] failed to persist pruned selections", error);
 		} finally {
-			// Refresh regardless of persistence outcome.
-			debouncedRefreshAndUpdate();
+			finishUpdate(signal);
 		}
 	};
+	const fullScan = debounce(runFullScan, 200);
+	function debouncedRefreshAndUpdate() {
+		refreshAll = true;
+		cancelScan();
+		fullScan();
+	}
 
 	return {
-		refreshAndUpdate,
+		refreshAndUpdate() {
+			refreshAll = true;
+			return runFullScan();
+		},
 		debouncedRefreshAndUpdate,
-		scheduleWatcherRefresh(recount) {
-			// Unrelated tree events must never postpone or cancel a pending count.
+		scheduleWatcherRefresh(recount, changedFile, parent) {
+			if (disposed) {
+				return;
+			}
+			if (changedFile && contributions.has(changedFile)) {
+				dirty.add(changedFile);
+				if (!updating) {
+					recountChanges();
+				}
+				return;
+			}
+			if (!changedFile) {
+				if (!parent || parents.size >= 32) {
+					refreshAll = true;
+				} else {
+					parents.add(parent);
+				}
+			}
 			if (recount) {
-				debouncedRefreshAndUpdate();
+				cancelScan();
+				fullScan();
 			} else {
 				refreshTree();
 			}
 		},
 		dispose() {
 			disposed = true;
-			refreshSeq++;
 			refreshTree.cancel();
-			debouncedRefreshAndUpdate.cancel();
-			currentAbort?.abort();
+			fullScan.cancel();
+			cancelScan();
 		},
-		handleWorkspaceFoldersChanged
+		async handleWorkspaceFoldersChanged() {
+			cancelScan();
+			try {
+				if (options.pruneSelectionsOutsideWorkspace(fileTreeProvider)) {
+					await options.persistSelections();
+				}
+			} catch (error) {
+				console.error("[ContextCraft] Failed to persist pruned selections", error);
+			} finally {
+				debouncedRefreshAndUpdate();
+			}
+		}
 	};
 }

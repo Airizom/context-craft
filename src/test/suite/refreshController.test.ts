@@ -20,7 +20,7 @@ function loadStatusUi() {
 
 function loadController(
 	resolveSelectedFiles: () => Promise<string[]>,
-	countTokens: () => Promise<number>
+	countTokens: typeof import("../../services/tokenCounter").countTokens
 ) {
 	const ui = loadStatusUi();
 	const vscodeMock = { workspace: { workspaceFolders: [{ uri: {} }] } };
@@ -29,15 +29,16 @@ function loadController(
 		"../tree/FileTreeProvider": {}
 	}) as typeof import("../../app/refreshController");
 	const refresh = sinon.spy();
+	const refreshMany = sinon.spy();
 	const controller = createRefreshController({
-		fileTreeProvider: { refresh, checkedPaths: new Set(["a"]) } as never,
+		fileTreeProvider: { refresh, refreshMany, checkedPaths: new Set(["a"]) } as never,
 		resolveSelectedFiles,
 		countTokens,
 		statusUi: ui.statusUi,
 		pruneSelectionsOutsideWorkspace: () => false,
 		persistSelections: async () => {}
 	});
-	return { controller, refresh, ...ui };
+	return { controller, refresh, refreshMany, ...ui };
 }
 
 function assertNotCalculating(statusBar: { text: string }, treeView: { message?: string }) {
@@ -46,6 +47,80 @@ function assertNotCalculating(statusBar: { text: string }, treeView: { message?:
 }
 
 suite("Watcher scheduling", () => {
+	test("saves update only affected contributions and structural events supersede queued changes", async () => {
+		const clock = sinon.useFakeTimers();
+		try {
+			const resolve = sinon.stub().resolves(["a", "b"]);
+			const scans: string[][] = [];
+			let value: number | undefined = 2;
+			const { controller, statusBar, refresh, refreshMany } = loadController(resolve, async (files, _, options) => {
+				scans.push(files);
+				for (const file of files) {
+					options?.contributions?.set(file, file === "a" ? value : 5);
+				}
+				return files.includes("b") ? (value ?? 0) + 5 : value ?? 0;
+			});
+			await controller.refreshAndUpdate();
+			assert.match(statusBar.text, /2 files .* 7 tokens/);
+			value = 4;
+			controller.scheduleWatcherRefresh(true, "a");
+			controller.scheduleWatcherRefresh(true, "a");
+			await clock.tickAsync(200);
+			assert.deepStrictEqual(scans, [["a", "b"], ["a"]]);
+			assert.strictEqual(resolve.callCount, 1);
+			assert.strictEqual(refresh.callCount, 1);
+			assert.match(statusBar.text, /2 files .* 9 tokens/);
+			value = undefined;
+			controller.scheduleWatcherRefresh(true, "a");
+			await clock.tickAsync(200);
+			assert.match(statusBar.text, /estimate unavailable/);
+			value = 3;
+			controller.scheduleWatcherRefresh(true, "a");
+			await clock.tickAsync(200);
+			assert.match(statusBar.text, /2 files .* 8 tokens/);
+			controller.scheduleWatcherRefresh(true, "a");
+			const parent = { fsPath: "/p" } as never;
+			controller.scheduleWatcherRefresh(true, undefined, parent);
+			await clock.tickAsync(200);
+			assert.deepStrictEqual(scans.slice(4), [["a", "b"]]);
+			assert.strictEqual(refresh.callCount, 1);
+			assert.deepStrictEqual(refreshMany.firstCall.args, [[parent]]);
+			controller.dispose();
+		} finally {
+			clock.restore();
+		}
+	});
+
+	test("retains saves during counting and rejects superseded incremental results", async () => {
+		const clock = sinon.useFakeTimers();
+		try {
+			let release!: () => void;
+			let calls = 0;
+			const { controller, statusBar } = loadController(async () => ["a"], async (_, signal, options) => {
+				const count = ++calls;
+				if (count < 3) {
+					await new Promise<void>(resolve => { release = resolve; });
+				}
+				options?.contributions?.set("a", count);
+				return count;
+			});
+			const initial = controller.refreshAndUpdate();
+			await clock.tickAsync(0);
+			controller.scheduleWatcherRefresh(true, "a");
+			release();
+			await initial;
+			await clock.tickAsync(200);
+			assert.strictEqual(calls, 2);
+			await controller.refreshAndUpdate();
+			release();
+			await clock.tickAsync(200);
+			assert.match(statusBar.text, /1 file .* 3 tokens/);
+			controller.dispose();
+		} finally {
+			clock.restore();
+		}
+	});
+
 	test("tree-only events preserve pending counts and never start another scan", async () => {
 		const clock = sinon.useFakeTimers();
 		try {

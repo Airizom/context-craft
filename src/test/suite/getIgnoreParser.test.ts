@@ -1,3 +1,4 @@
+import ignore from "ignore";
 import * as assert from "assert";
 import * as path from "path";
 import * as os from "os";
@@ -72,6 +73,24 @@ suite("getIgnoreParser", () => {
 		assert.ok(parser.ignores("nested/.git"));
 		assert.ok(parser.ignores("node_modules/package/index.js"));
 		assert.strictEqual(parser.ignores("dist/keep.txt"), false);
+	});
+
+	test("rotates the match cache without losing exclusions or rereading rules", async () => {
+		let builds = 0;
+		const { getIgnoreParser: getParser } = proxyquireNoCallThru("../../services/ignoreParser", {
+			vscode: vscodeMock,
+			"../constants": { MAX_COLLECTED_FILES: 2 },
+			ignore: () => { builds++; return ignore(); }
+		}) as typeof import("../../services/ignoreParser");
+		await fs.writeFile(gitignoreFile, "*.log\n!dist/\n");
+		const parser = await getParser(toUri(tempRoot));
+		for (let i = 0; i < 9; i++) {
+			assert.ok(parser.ignores(`file${i}.log`));
+		}
+		assert.strictEqual(builds, 3);
+		assert.strictEqual(parser.ignores("dist/file.ts"), false);
+		assert.ok(parser.ignores(".git/objects"));
+		assert.strictEqual(await getParser(toUri(tempRoot)), parser);
 	});
 
 	test("rejects when .gitignore exists but cannot be read", async function () {

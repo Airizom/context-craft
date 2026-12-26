@@ -36,7 +36,7 @@ function dropCoveredSelections(uris: vscode.Uri[]): vscode.Uri[] {
 
 export async function resolveSelectedFiles(
 	fileTree: FileTreeProvider,
-	_root?: vscode.Uri,
+	metadata?: Map<string, vscode.FileStat>,
 	signal?: AbortSignal
 ): Promise<string[]> {
 	const selections = Array.from(fileTree.checkedPaths);
@@ -72,7 +72,7 @@ export async function resolveSelectedFiles(
 		}
 
 		const collected = await collectFiles(
-			dropCoveredSelections(group.uris), ignoreParser, group.root, signal, MAX_COLLECTED_FILES - files.size
+			dropCoveredSelections(group.uris), ignoreParser, group.root, signal, MAX_COLLECTED_FILES - files.size, metadata
 		);
 		for (const file of collected) {
 			files.add(file);

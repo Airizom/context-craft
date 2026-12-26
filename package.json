@@ -248,7 +248,7 @@
     "typescript": "^5.8.3"
   },
   "dependencies": {
-    "gpt-tokenizer": "^2.9.0",
+    "gpt-tokenizer": "^4.1.2",
     "ignore": "^5.3.2"
   },
   "capabilities": {

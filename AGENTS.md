@@ -9,7 +9,7 @@
 
 ## Development commands
 
-Use Node.js 22 to match CI. Run `npm ci` from the repository root to install locked dependencies.
+Use Node.js 26 LTS to match CI. CI reads the version from [`.nvmrc`](./.nvmrc). Run `npm ci` from the repository root to install locked dependencies.
 
 | Command | Purpose |
 | --- | --- |

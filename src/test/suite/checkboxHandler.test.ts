@@ -66,6 +66,29 @@ suite("createCheckboxHandler()", () => {
 		assert.deepStrictEqual([...provider.checkedPaths], [...files, folder]);
 	});
 
+	test("interleaved groups do not rescan the selection for every target", async () => {
+		let iterations = 0;
+		class TrackedPaths extends Set<string> {
+			override [Symbol.iterator]() {
+				iterations++;
+				return super[Symbol.iterator]();
+			}
+		}
+		const paths = new TrackedPaths();
+		const provider = Object.assign(new MockFileTreeProvider({}), { checkedPaths: paths });
+		const items = Array.from({ length: 500 }, (_, i) => createMockUri(path.join(root, String(i % 10), String(i))));
+		await toggleSelections(items.map(item => [item, true]), provider as never);
+		assert.strictEqual(paths.size, items.length);
+		assert.ok(iterations <= 2);
+	});
+
+	test("a later parent toggle removes descendants added during the same batch", async () => {
+		const provider = new MockFileTreeProvider(map);
+		const { fire } = createHarness(provider);
+		await fire([[fileA, CHECKED], [folder, CHECKED], [fileB, UNCHECKED], [folder, UNCHECKED]]);
+		assert.deepStrictEqual([...provider.checkedPaths], []);
+	});
+
 	test("preserves parent/child order and direction changes within one event", async () => {
 		const provider = new MockFileTreeProvider(map);
 		const { fire } = createHarness(provider);

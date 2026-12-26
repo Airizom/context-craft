@@ -1,5 +1,10 @@
 import * as vscode from "vscode";
 import * as path from "path";
+import { evictOldestCacheEntries } from "../utils/cache";
+
+const MAX_TREE_ENTRIES = 50_000;
+const MAX_INVALIDATIONS = 1024;
+const ignoredDirs = new Set([".git", "node_modules", ".vscode", "dist", "build", "out", "target", ".next", ".nuxt"]);
 
 export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	public readonly checkedPaths: Set<string>;
@@ -7,6 +12,9 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	public readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
 	public readonly kindCache = new Map<string, vscode.FileType>();
 	public readonly childrenCache = new Map<string, vscode.Uri[]>();
+	private readonly listingUris = new Map<string, vscode.Uri>();
+	private readonly cachedAncestors = new Set<string>();
+	private listingWeight = 0;
 	private selectionParents?: Set<string>;
 	private pendingSubtreeInvalidations = new Set<string>();
 	/**
@@ -23,8 +31,9 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	public constructor(
 		initialChecked: Set<string>,
 		context: vscode.ExtensionContext,
-		private readonly scheduleRefresh: (recount: boolean) => void,
-		private readonly isIgnored: (root: string, relative: string) => boolean = () => false
+		private readonly scheduleRefresh: (recount: boolean, changedFile?: string, parent?: vscode.Uri) => void,
+		private readonly isIgnored: (root: string, relative: string) => boolean = () => false,
+		private readonly invalidateFile: (file: string) => void = () => {}
 	) {
 		this.checkedPaths = initialChecked;
 		const watcher = vscode.workspace.createFileSystemWatcher(
@@ -49,31 +58,13 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 				for (const ws of roots) {
 					this.kindCache.set(ws.uri.fsPath, vscode.FileType.Directory);
 				}
+				evictOldestCacheEntries(this.kindCache, MAX_TREE_ENTRIES);
 				return roots.map(ws => ws.uri);
 			}
-			// For single-root, show the contents directly
-			const childUris: vscode.Uri[] = [];
-			const types = new Map<string, vscode.FileType>();
-			for (const ws of roots) {
-				const startSeq = this.beginRead();
-				let entries: [string, vscode.FileType][];
-				let stale: boolean;
-				try {
-					entries = await vscode.workspace.fs.readDirectory(ws.uri);
-					stale = this.wasInvalidatedSince(ws.uri.fsPath, startSeq);
-				} finally {
-					this.endRead();
-				}
-				for (const [name, type] of entries) {
-					const candidate = vscode.Uri.joinPath(ws.uri, name);
-					types.set(candidate.fsPath, type);
-					if (!stale) {
-						this.kindCache.set(candidate.fsPath, type);
-					}
-					childUris.push(candidate);
-				}
+			if (!roots.length) {
+				return [];
 			}
-			return this.sortUris(childUris, types);
+			element = roots[0].uri;
 		}
 		const cacheKey = element.fsPath;
 		const cachedChildren = this.childrenCache.get(cacheKey);
@@ -106,9 +97,41 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 			for (const [key, type] of types) {
 				this.kindCache.set(key, type);
 			}
-			this.childrenCache.set(cacheKey, sorted);
+			evictOldestCacheEntries(this.kindCache, MAX_TREE_ENTRIES);
+			this.dropListing(cacheKey);
+			if (sorted.length < MAX_TREE_ENTRIES) {
+				this.childrenCache.set(cacheKey, sorted);
+				this.listingUris.set(cacheKey, element);
+				this.listingWeight += sorted.length + 1;
+				while (this.listingWeight > MAX_TREE_ENTRIES) {
+					this.dropListing(this.childrenCache.keys().next().value!);
+				}
+			}
+			this.rememberAncestors(cacheKey);
 		}
 		return sorted;
+	}
+
+	// Keep a conservative index of paths that could have cached descendants.
+	// Stale positives cost a scan, but new files in uncached build trees cost nothing.
+	private rememberAncestors(dir: string): void {
+		while (!this.cachedAncestors.has(dir)) {
+			this.cachedAncestors.add(dir);
+			if (this.cachedAncestors.size > MAX_TREE_ENTRIES) {
+				this.invalidateFileSystemCache();
+				return;
+			}
+			dir = path.dirname(dir);
+		}
+	}
+
+	private dropListing(key: string): void {
+		const children = this.childrenCache.get(key);
+		if (children) {
+			this.listingWeight -= children.length + 1;
+			this.childrenCache.delete(key);
+			this.listingUris.delete(key);
+		}
 	}
 
 	private beginRead(): number {
@@ -124,7 +147,7 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 		}
 	}
 
-	private recordInvalidation(uri: vscode.Uri, structural: boolean): void {
+	private recordInvalidation(uri: vscode.Uri): void {
 		this.invalidationSeq++;
 		if (this.inFlightReads === 0) {
 			return;
@@ -132,8 +155,11 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 		const seq = this.invalidationSeq;
 		this.pathInvalidations.set(uri.fsPath, seq);
 		this.pathInvalidations.set(path.dirname(uri.fsPath), seq);
-		if (structural) {
-			this.subtreeInvalidations.set(uri.fsPath, seq);
+		this.subtreeInvalidations.set(uri.fsPath, seq);
+		if (this.pathInvalidations.size > MAX_INVALIDATIONS) {
+			this.lastFullInvalidation = seq;
+			this.pathInvalidations.clear();
+			this.subtreeInvalidations.clear();
 		}
 	}
 
@@ -166,28 +192,34 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	}
 
 	private handleWatcherEvent(uri: vscode.Uri, structural: boolean): void {
+		this.invalidateFile(uri.fsPath);
+		if (!structural) {
+			if (this.affectsSelection(uri, false)) {
+				// Ignore rules can change membership even if the ignore file is selected.
+				const rulesChanged = path.basename(uri.fsPath) === ".gitignore" && this.isWorkspaceRootPath(path.dirname(uri.fsPath));
+				this.scheduleRefresh(true, rulesChanged ? undefined : uri.fsPath);
+			}
+			return;
+		}
+
 		const parentPath = path.dirname(uri.fsPath);
-		// Events that can change a visible listing must always invalidate and refresh:
-		// the parent's (or entry's own) children are cached, or the parent is a
-		// workspace root (root listings are not cached but are always shown).
-		const affectsVisibleListing =
-			this.childrenCache.has(parentPath) ||
-			this.childrenCache.has(uri.fsPath) ||
-			this.isWorkspaceRootPath(parentPath);
-		this.recordInvalidation(uri, structural);
-		if (structural) {
-			this.kindCache.delete(uri.fsPath);
-			this.childrenCache.delete(parentPath);
-			this.kindCache.delete(parentPath);
-			this.childrenCache.delete(uri.fsPath);
-			// A structural event at a directory may replace its whole subtree.
-			if (this.kindCache.size || this.childrenCache.size) {
-				this.pendingSubtreeInvalidations.add(uri.fsPath);
+		const atRoot = this.isWorkspaceRootPath(parentPath);
+		const rootListing = atRoot && vscode.workspace.workspaceFolders?.length === 1;
+		const parent = rootListing ? undefined : this.listingUris.get(parentPath);
+		const affectsListing = atRoot || parent || this.childrenCache.has(uri.fsPath);
+		this.recordInvalidation(uri);
+		this.kindCache.delete(uri.fsPath);
+		this.dropListing(parentPath);
+		this.dropListing(uri.fsPath);
+		if (this.cachedAncestors.has(uri.fsPath)) {
+			this.pendingSubtreeInvalidations.add(uri.fsPath);
+			if (this.pendingSubtreeInvalidations.size > MAX_INVALIDATIONS) {
+				this.invalidateFileSystemCache();
 			}
 		}
-		const recount = this.affectsSelection(uri, structural);
-		if (recount || (structural && (affectsVisibleListing || !this.shouldIgnoreWatcherEvent(uri)))) {
-			this.scheduleRefresh(recount);
+		const recount = this.affectsSelection(uri, true);
+		if (recount || affectsListing || !this.shouldIgnoreWatcherEvent(uri)) {
+			this.scheduleRefresh(recount, undefined, parent);
 		}
 	}
 
@@ -245,11 +277,15 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 		const roots = this.pendingSubtreeInvalidations;
 		this.pendingSubtreeInvalidations = new Set<string>();
 		for (const cache of [this.kindCache, this.childrenCache] as Map<string, unknown>[]) {
-			for (const key of Array.from(cache.keys())) {
+			for (const key of cache.keys()) {
 				let current = path.dirname(key);
 				while (true) {
 					if (roots.has(current)) {
-						cache.delete(key);
+						if (cache === this.childrenCache) {
+							this.dropListing(key);
+						} else {
+							cache.delete(key);
+						}
 						break;
 					}
 					const parent = path.dirname(current);
@@ -273,7 +309,6 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 		}
 		const relativePath = path.relative(root.uri.fsPath, uri.fsPath);
 		const pathSegments = relativePath.split(path.sep);
-		const ignoredDirs = new Set(['.git', 'node_modules', '.vscode', 'dist', 'build', 'out', 'target', '.next', '.nuxt']);
 		return pathSegments.some(segment => ignoredDirs.has(segment));
 	}
 
@@ -361,6 +396,9 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 	public invalidateFileSystemCache(): void {
 		this.lastFullInvalidation = ++this.invalidationSeq;
 		this.childrenCache.clear();
+		this.listingUris.clear();
+		this.cachedAncestors.clear();
+		this.listingWeight = 0;
 		this.kindCache.clear();
 		this.pendingSubtreeInvalidations.clear();
 	}
@@ -402,6 +440,8 @@ export class FileTreeProvider implements vscode.TreeDataProvider<vscode.Uri> {
 		}
 		if (!stale) {
 			this.kindCache.set(uri.fsPath, type);
+			evictOldestCacheEntries(this.kindCache, MAX_TREE_ENTRIES);
+			this.rememberAncestors(path.dirname(uri.fsPath));
 		}
 		return this.hasDirectoryFlag(type);
 	}

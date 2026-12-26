@@ -1,8 +1,9 @@
+import * as path from "path";
 import * as vscode from "vscode";
 import { registerCommands } from "./commands";
 import { updateSelectedPaths } from "./commands/commandUtils";
 import { createCheckboxHandler } from "./app/checkboxHandler";
-import { createRefreshController } from "./app/refreshController";
+import { createRefreshController, type RefreshController } from "./app/refreshController";
 import { createStatusUi } from "./app/statusUi";
 import { registerTreeViewFocus } from "./app/treeViewFocus";
 import { STATE_KEY_SELECTED } from "./constants";
@@ -10,19 +11,25 @@ import { toggleSelections } from "./selection/selectionLogic";
 import { pruneSelectionsOutsideWorkspace, resolveSelectedFiles } from "./selection/selectionResolver";
 import { ignoreParserCache } from "./services/ignoreParser";
 import { disposeTokenizer } from "./services/tokenizer";
-import { countTokens } from "./services/tokenCounter";
+import { countTokens, invalidateTokenCount } from "./services/tokenCounter";
 import { FileTreeProvider } from "./tree/FileTreeProvider";
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-	let scheduleWatcherRefresh: (recount: boolean) => void = () => {};
+	let scheduleWatcherRefresh: RefreshController["scheduleWatcherRefresh"] = () => {};
 
 	const persisted: string[] =
 		context.workspaceState.get<string[]>(STATE_KEY_SELECTED) ?? [];
 	const fileTreeProvider = new FileTreeProvider(
 		new Set(persisted),
 		context,
-		recount => scheduleWatcherRefresh(recount),
-		(root, relative) => ignoreParserCache.get(root)?.parser.ignores(relative) ?? false
+		(...args) => scheduleWatcherRefresh(...args),
+		(root, relative) => ignoreParserCache.get(root)?.parser.ignores(relative) ?? false,
+		file => {
+			invalidateTokenCount(file);
+			if (path.basename(file) === ".gitignore") {
+				ignoreParserCache.delete(path.dirname(file));
+			}
+		}
 	);
 
 	const treeView = vscode.window.createTreeView("contextCraftFileBrowser", {

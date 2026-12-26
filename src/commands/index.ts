@@ -16,7 +16,7 @@ import { FileTreeProvider } from "../tree/FileTreeProvider";
 
 export interface CommandDependencies {
 	fileTreeProvider: FileTreeProvider;
-	resolveSelectedFiles: (fileTree: FileTreeProvider, root?: vscode.Uri, signal?: AbortSignal) => Promise<string[]>;
+	resolveSelectedFiles: typeof import("../selection/selectionResolver").resolveSelectedFiles;
 	refresh: () => void;
 }
 

@@ -3,7 +3,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { MAX_COLLECTED_FILES, MAX_COPY_PAYLOAD_CHARS, MAX_PREVIEW_BYTES } from "../constants";
 import { FileTreeProvider } from "../tree/FileTreeProvider";
-import { countTextTokens } from "../services/tokenCounter";
+import { cachedCount } from "../services/tokenCounter";
 import { isBinary } from "../utils/binary";
 import { escapeXmlAttribute } from "../utils/xml";
 
@@ -40,7 +40,7 @@ interface CopyEntry {
   tokens: number | undefined;
 }
 
-async function readCopyEntry(abs: string, root: string, indent: string): Promise<CopyEntry> {
+async function readCopyEntry(abs: string, root: string, indent: string, metadata?: vscode.FileStat): Promise<CopyEntry> {
   const rel = path.relative(root, abs);
   const name = escapeXmlAttribute(path.basename(rel));
   const xmlPath = escapeXmlAttribute(rel.split(path.sep).join("/"));
@@ -49,15 +49,12 @@ async function readCopyEntry(abs: string, root: string, indent: string): Promise
   const uri = vscode.Uri.file(abs);
   let stats: vscode.FileStat;
   try {
-    stats = await vscode.workspace.fs.stat(uri);
+    stats = metadata ?? await vscode.workspace.fs.stat(uri);
   } catch {
     return placeholder('error="true" comment="Error checking file size"');
   }
   if (stats.size > MAX_PREVIEW_BYTES) {
     return placeholder('truncated="true"');
-  }
-  if (await isBinary(abs, stats)) {
-    return placeholder('binary="true"');
   }
 
   let bytes: Uint8Array;
@@ -69,21 +66,20 @@ async function readCopyEntry(abs: string, root: string, indent: string): Promise
   if (bytes.length > MAX_PREVIEW_BYTES) {
     return placeholder('truncated="true"');
   }
+  if (isBinary(bytes)) {
+    return placeholder('binary="true"');
+  }
   const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
   const escaped = text.replaceAll("]]>", "]]]]><![CDATA[>");
   const xml = `${tag}><![CDATA[${escaped}]]></file>`;
-  // A failed estimate must not discard successfully read contents.
-  const tokens = await countTextTokens(abs, stats, text).catch(() => undefined);
-  return { xml, tokens };
+  // The status scan owns tokenization. Copy never queues or waits for worker jobs.
+  return { xml, tokens: bytes.length === stats.size ? cachedCount(abs, stats) : undefined };
 }
 
 export function registerCopySelectedCommand(
   context: vscode.ExtensionContext,
   fileTreeProvider: FileTreeProvider,
-  resolveSelectedFiles: (
-    fileTree: FileTreeProvider,
-    root?: vscode.Uri
-  ) => Promise<string[]>
+  resolveSelectedFiles: typeof import("../selection/selectionResolver").resolveSelectedFiles
 ): void {
   context.subscriptions.push(
     vscode.commands.registerCommand("contextCraft.copySelected", async () => {
@@ -94,8 +90,9 @@ export function registerCopySelectedCommand(
         );
         return;
       }
+      const metadata = new Map<string, vscode.FileStat>();
       const absoluteFiles = (
-        await resolveSelectedFiles(fileTreeProvider)
+        await resolveSelectedFiles(fileTreeProvider, metadata)
       ).sort();
 
       if (absoluteFiles.length === 0) {
@@ -136,7 +133,7 @@ export function registerCopySelectedCommand(
           const batchSize = 8;
           for (let start = 0; start < files.length; start += batchSize) {
             const batch = files.slice(start, start + batchSize);
-            const entries = await Promise.all(batch.map(abs => readCopyEntry(abs, workspaceKey, indent)));
+            const entries = await Promise.all(batch.map(abs => readCopyEntry(abs, workspaceKey, indent, metadata.get(abs))));
             for (const { xml, tokens } of entries) {
               xmlChunks.push(xml);
               tokenCount = tokenCount === undefined || tokens === undefined ? undefined : tokenCount + tokens;

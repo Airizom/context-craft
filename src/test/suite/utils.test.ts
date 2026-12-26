@@ -5,6 +5,7 @@ import * as fs from "fs/promises";
 import proxyquire = require("proxyquire");
 import type * as vscode from "vscode";
 import ignore from "ignore";
+import { isBinary } from "../../utils/binary";
 import { createMockUri, createVsCodeMock } from "../mocks";
 
 const proxyquireNoCallThru = proxyquire.noCallThru();
@@ -12,9 +13,6 @@ const vscodeMock = createVsCodeMock();
 const { collectFiles } = proxyquireNoCallThru("../../services/fileCollector", {
 	vscode: vscodeMock
 }) as typeof import("../../services/fileCollector");
-const { isBinary } = proxyquireNoCallThru("../../utils/binary", {
-	vscode: vscodeMock
-}) as typeof import("../../utils/binary");
 
 suite("utils helpers", () => {
 	let tempRoot: string;
@@ -58,118 +56,14 @@ suite("utils helpers", () => {
 		assert.deepStrictEqual(collected, [included]);
 	});
 
-	test("isBinary() detects NUL bytes", async function () {
-		this.timeout(3000);
-		const textFile: string   = path.join(tempRoot, "plain.txt");
-		const binaryFile: string = path.join(tempRoot, "binary.bin");
-
-		await fs.writeFile(textFile,  Buffer.from("just ascii"));
-		await fs.writeFile(binaryFile, Buffer.from([0, 1, 2, 3, 4]));
-
-		assert.strictEqual(await isBinary(textFile),  false, "ascii file mis-classified");
-		assert.strictEqual(await isBinary(binaryFile), true,  "binary file mis-classified");
-	});
-
-	test("isBinary() reads at most 512 bytes and closes the handle", async function () {
-		this.timeout(3000);
-		const requestedLengths: number[] = [];
-		let closeCount = 0;
-		const fsStub = {
-			open: async () => ({
-				read: async (buffer: Buffer, offset: number, length: number, position: number) => {
-					requestedLengths.push(length);
-					assert.strictEqual(offset, 0);
-					assert.strictEqual(position, 0);
-					buffer.fill(0x61, offset, offset + length);
-					buffer[length - 1] = 0;
-					return { bytesRead: length, buffer };
-				},
-				close: async () => { closeCount++; }
-			})
-		};
-		const { isBinary: isBinaryWithStub } = proxyquireNoCallThru("../../utils/binary", {
-			vscode: vscodeMock,
-			"fs/promises": fsStub
-		}) as typeof import("../../utils/binary");
-
-		const result = await isBinaryWithStub(path.join(tempRoot, "huge-file.bin"));
-
-		assert.strictEqual(result, true, "NUL byte in prefix not detected");
-		assert.deepStrictEqual(requestedLengths, [512]);
-		assert.strictEqual(closeCount, 1, "file handle was not closed");
-	});
-
-	test("isBinary() does not cache a failed read", async function () {
-		this.timeout(3000);
-		let openCount = 0;
-		const fsStub = {
-			open: async () => {
-				openCount++;
-				if (openCount === 1) {
-					throw new Error("EBUSY");
-				}
-				return {
-					read: async (buffer: Buffer, offset: number, length: number) => {
-						const text = Buffer.from("plain text");
-						text.copy(buffer, offset);
-						return { bytesRead: Math.min(text.length, length), buffer };
-					},
-					close: async () => { /* noop */ }
-				};
-			}
-		};
-		const vscodeStub = {
-			...vscodeMock,
-			workspace: {
-				...vscodeMock.workspace,
-				fs: { ...vscodeMock.workspace.fs, stat: async () => ({ mtime: 42, size: 10 }) }
-			}
-		};
-		const { isBinary: isBinaryWithStub } = proxyquireNoCallThru("../../utils/binary", {
-			vscode: vscodeStub,
-			"fs/promises": fsStub
-		}) as typeof import("../../utils/binary");
-		const target = path.join(tempRoot, "flaky.txt");
-
-		assert.strictEqual(await isBinaryWithStub(target), true, "failed read should be treated as binary");
-		assert.strictEqual(await isBinaryWithStub(target), false, "recovered read should be re-evaluated");
-		assert.strictEqual(openCount, 2, "second call should attempt the read again");
-	});
-
-	test("isBinary() re-evaluates when size changes but mtime is preserved", async function () {
-		this.timeout(3000);
-		let openCount = 0;
-		const fsStub = {
-			open: async () => {
-				openCount++;
-				const content = openCount === 1 ? Buffer.from("plain text") : Buffer.from([0x61, 0, 0x62]);
-				return {
-					read: async (buffer: Buffer, offset: number, length: number) => {
-						content.copy(buffer, offset);
-						return { bytesRead: Math.min(content.length, length), buffer };
-					},
-					close: async () => { /* noop */ }
-				};
-			}
-		};
-		let statSize = 10;
-		const vscodeStub = {
-			...vscodeMock,
-			workspace: {
-				...vscodeMock.workspace,
-				fs: { ...vscodeMock.workspace.fs, stat: async () => ({ mtime: 42, size: statSize }) }
-			}
-		};
-		const { isBinary: isBinaryWithStub } = proxyquireNoCallThru("../../utils/binary", {
-			vscode: vscodeStub,
-			"fs/promises": fsStub
-		}) as typeof import("../../utils/binary");
-		const target = path.join(tempRoot, "replaced.txt");
-
-		assert.strictEqual(await isBinaryWithStub(target), false, "initial text file mis-classified");
-		statSize = 3;
-		assert.strictEqual(await isBinaryWithStub(target), true, "replacement with different size should be re-evaluated");
-		assert.strictEqual(openCount, 2, "second call should reread the file");
+	test("binary detection inspects only the first 512 bytes of the exact view", () => {
+		const bytes = Buffer.alloc(515, 65);
+		bytes[0] = bytes[513] = 0;
+		assert.strictEqual(isBinary(bytes.subarray(1)), false);
+		bytes[512] = 0;
+		assert.strictEqual(isBinary(bytes.subarray(1)), true);
+		assert.strictEqual(isBinary(Buffer.alloc(0)), false);
+		assert.strictEqual(isBinary(Buffer.from([0])), true);
 	});
 
 	test("collectFiles() handles deep directory nesting with ignore rules", async function () {

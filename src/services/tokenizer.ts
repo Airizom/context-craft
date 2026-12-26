@@ -4,6 +4,7 @@ import { createLimit } from "../utils/asyncLimit";
 
 // One lazy worker keeps the vocabulary off the extension host and avoids loading
 // a separate copy per file. Only send the next string once the worker is free.
+const TOKENIZATION_TIMEOUT_MS = 5000;
 const serialize = createLimit(1);
 let worker: Worker | undefined;
 let pending: ((result: number | Error) => void) | undefined;
@@ -27,9 +28,13 @@ function startWorker(): Worker {
 }
 
 export function disposeTokenizer(): void {
+	stopWorker(new Error("Tokenizer stopped"));
+}
+
+function stopWorker(error: Error): void {
 	const instance = worker;
 	worker = undefined;
-	pending?.(new Error("Tokenizer stopped"));
+	pending?.(error);
 	void instance?.terminate();
 }
 
@@ -40,6 +45,8 @@ export function tokenize(text: string, signal?: AbortSignal): Promise<number> {
 		}
 		const instance = worker ??= startWorker();
 		instance.ref();
+		// Bound the active job, excluding time spent waiting in the queue.
+		const timeout = setTimeout(() => stopWorker(new Error("Tokenizer timed out")), TOKENIZATION_TIMEOUT_MS);
 		try {
 			return await new Promise<number>((resolve, reject) => {
 				pending = result => {
@@ -56,6 +63,7 @@ export function tokenize(text: string, signal?: AbortSignal): Promise<number> {
 				instance.postMessage(text);
 			});
 		} finally {
+			clearTimeout(timeout);
 			signal?.removeEventListener("abort", disposeTokenizer);
 			pending = undefined;
 			instance.unref();

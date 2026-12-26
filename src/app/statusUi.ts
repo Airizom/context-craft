@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 
 export interface StatusUi {
-	updateCounts: (filesCount: number, tokensCount: number) => void;
+	updateCounts: (filesCount: number, tokensCount: number, missing?: number) => void;
 	setCalculating: (hint?: string) => void;
 	setNoWorkspace: () => void;
 	setError: () => void;
@@ -20,9 +20,9 @@ export function createStatusUi(
 	tokenStatusBar.text = "$(symbol-string) 0 files | 0 tokens";
 	context.subscriptions.push(tokenStatusBar);
 
-	const updateCounts = (filesCount: number, tokensCount: number) => {
+	const updateCounts = (filesCount: number, tokensCount: number, missing = 0) => {
 		const fileText = `${filesCount} file${filesCount === 1 ? "" : "s"}`;
-		const tokenText = `${tokensCount.toLocaleString()} tokens`;
+		const tokenText = missing ? "token estimate unavailable" : `${tokensCount.toLocaleString()} tokens`;
 		tokenStatusBar.text = `$(symbol-string) ${fileText} | ${tokenText}`;
 		treeView.message = `${fileText} | ${tokenText}`;
 	};

@@ -13,6 +13,7 @@ export async function toggleSelections(
 	tree: FileTreeProvider
 ): Promise<void> {
 	const snapshot = Array.from(tree.checkedPaths);
+	const selections = new SelectionIndex(tree.checkedPaths, items);
 	try {
 		let index = 0;
 		while (index < items.length) {
@@ -32,10 +33,10 @@ export async function toggleSelections(
 			// An explicit ancestor can become partial on the first check, then
 			// become full again. Preserve its position in the saved selection.
 			if (checked && targets.size > 1 && hasSelectedAncestor(first.fsPath, root, tree.checkedPaths)) {
-				await applySiblings(first, new Set([first.fsPath]), checked, root, tree);
+				await applySiblings(first, new Set([first.fsPath]), checked, root, tree, selections);
 				targets.delete(first.fsPath);
 			}
-			await applySiblings(first, targets, checked, root, tree);
+			await applySiblings(first, targets, checked, root, tree, selections);
 		}
 	} catch (error) {
 		// Roll back the entire event if a tree lookup fails.
@@ -61,22 +62,66 @@ function hasSelectedAncestor(current: string, root: string | undefined, selected
 	return false;
 }
 
-async function applySiblings(
-	first: vscode.Uri, targets: Set<string>, checked: boolean, root: string | undefined, tree: FileTreeProvider
-): Promise<void> {
-	// Remove redundant descendants in one pass, without crossing nested roots.
-	const parentPath = targets.size === 1 && targets.has(first.fsPath) ? first.fsPath : path.dirname(first.fsPath);
-	const prefix = parentPath.endsWith(path.sep) ? parentPath : parentPath + path.sep;
-	for (const selected of tree.checkedPaths) {
-		if (selected.startsWith(prefix) && hasSelectedAncestor(selected, root, targets) &&
-			vscode.workspace.getWorkspaceFolder(vscode.Uri.file(selected))?.uri.fsPath === root) {
-			tree.checkedPaths.delete(selected);
+// Index only ancestors that this event can toggle. Entries may outlive a
+// deletion within the batch, since deleting an absent path is a no-op.
+class SelectionIndex {
+	private readonly targets: Set<string>;
+	private readonly descendants = new Map<string, Set<string>>();
+
+	constructor(private readonly paths: Set<string>, items: ReadonlyArray<[vscode.Uri, boolean]>) {
+		this.targets = new Set(items.map(([uri]) => uri.fsPath));
+		for (const selected of paths) {
+			this.index(selected);
 		}
+	}
+
+	private index(selected: string): void {
+		let current = selected;
+		while (true) {
+			const parent = path.dirname(current);
+			if (parent === current) {
+				break;
+			}
+			if (this.targets.has(parent)) {
+				const bucket = this.descendants.get(parent) ?? new Set<string>();
+				bucket.add(selected);
+				this.descendants.set(parent, bucket);
+			}
+			current = parent;
+		}
+	}
+
+	add(selected: string): void {
+		if (!this.paths.has(selected)) {
+			this.index(selected);
+			this.paths.add(selected);
+		}
+	}
+
+	removeDescendants(target: string, root: string | undefined): void {
+		const bucket = this.descendants.get(target);
+		if (bucket) {
+			for (const selected of bucket) {
+				if (vscode.workspace.getWorkspaceFolder(vscode.Uri.file(selected))?.uri.fsPath === root) {
+					this.paths.delete(selected);
+				}
+			}
+			this.descendants.delete(target);
+		}
+	}
+}
+
+async function applySiblings(
+	first: vscode.Uri, targets: Set<string>, checked: boolean, root: string | undefined,
+	tree: FileTreeProvider, selections: SelectionIndex
+): Promise<void> {
+	for (const target of targets) {
+		selections.removeDescendants(target, root);
 	}
 
 	if (checked) {
 		for (const target of targets) {
-			tree.checkedPaths.add(target);
+			selections.add(target);
 		}
 	} else {
 		let current = first.fsPath;
@@ -92,7 +137,7 @@ async function applySiblings(
 			current = parent;
 		}
 		if (highest !== undefined) {
-			await reselectSiblingsExcept(vscode.Uri.file(highest), first.fsPath, tree);
+			await reselectSiblingsExcept(vscode.Uri.file(highest), first.fsPath, tree, selections);
 		}
 		for (const target of targets) {
 			tree.checkedPaths.delete(target);
@@ -103,7 +148,7 @@ async function applySiblings(
 	while (cursor) {
 		const children = await tree.getChildren(cursor);
 		if (children.length && children.every(child => tree.checkedPaths.has(child.fsPath))) {
-			tree.checkedPaths.add(cursor.fsPath);
+			selections.add(cursor.fsPath);
 		} else {
 			tree.checkedPaths.delete(cursor.fsPath);
 		}
@@ -112,13 +157,13 @@ async function applySiblings(
 }
 
 async function reselectSiblingsExcept(
-	parent: vscode.Uri, excludedPath: string, tree: FileTreeProvider
+	parent: vscode.Uri, excludedPath: string, tree: FileTreeProvider, selections: SelectionIndex
 ): Promise<void> {
 	for (const child of await tree.getChildren(parent)) {
 		if (excludedPath.startsWith(child.fsPath + path.sep)) {
-			await reselectSiblingsExcept(child, excludedPath, tree);
+			await reselectSiblingsExcept(child, excludedPath, tree, selections);
 		} else if (child.fsPath !== excludedPath) {
-			tree.checkedPaths.add(child.fsPath);
+			selections.add(child.fsPath);
 		}
 	}
 }
